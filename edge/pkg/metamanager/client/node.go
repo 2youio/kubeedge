@@ -146,6 +146,12 @@ func handleNodeResp(content []byte) (*api.Node, error) {
 	}
 
 	if reflect.DeepEqual(nodeResp.Err, apierrors.StatusError{}) {
+		// A reply without an error must carry the node. An empty node means the
+		// request failed with an error that was lost on the way (older
+		// cloudcore), so do not return it as a success.
+		if nodeResp.Object == nil || nodeResp.Object.Name == "" {
+			return nil, fmt.Errorf("invalid node response: no error and no node returned")
+		}
 		return nodeResp.Object, nil
 	}
 	return nodeResp.Object, &nodeResp.Err
