@@ -81,13 +81,14 @@ func TestToAPIStatusError(t *testing.T) {
 	connRefused := newConnRefusedError()
 
 	tests := []struct {
-		name        string
-		err         error
-		wantNil     bool
-		wantSame    error // the exact error that must be returned, if set
-		wantCode    int32
-		wantReason  metav1.StatusReason
-		wantMessage string
+		name         string
+		err          error
+		wantNil      bool
+		wantSame     error // the exact error that must be returned, if set
+		wantCode     int32
+		wantReason   metav1.StatusReason
+		wantMessage  string
+		exactMessage bool // wantMessage must be the whole message
 	}{
 		{
 			name:    "nil stays nil",
@@ -102,11 +103,19 @@ func TestToAPIStatusError(t *testing.T) {
 			wantReason: metav1.StatusReasonConflict,
 		},
 		{
-			name:        "wrapped StatusError keeps its code and the wrapper's text",
-			err:         fmt.Errorf("patch pod: %w", conflict),
-			wantCode:    http.StatusConflict,
-			wantReason:  metav1.StatusReasonConflict,
-			wantMessage: "patch pod: " + conflict.Error(),
+			name:         "wrapped StatusError keeps its code and the wrapper's text",
+			err:          fmt.Errorf("patch pod: %w", conflict),
+			wantCode:     http.StatusConflict,
+			wantReason:   metav1.StatusReasonConflict,
+			wantMessage:  "patch pod: " + conflict.Error(),
+			exactMessage: true,
+		},
+		{
+			name:        "wrapped nil StatusError becomes an internal error",
+			err:         fmt.Errorf("patch pod: %w", (*apierrors.StatusError)(nil)),
+			wantCode:    http.StatusInternalServerError,
+			wantReason:  metav1.StatusReasonInternalError,
+			wantMessage: "patch pod: ",
 		},
 		{
 			name:        "url.Error becomes an internal error",
@@ -145,6 +154,9 @@ func TestToAPIStatusError(t *testing.T) {
 			}
 			if statusErr.ErrStatus.Reason != tt.wantReason {
 				t.Errorf("reason = %q, want %q", statusErr.ErrStatus.Reason, tt.wantReason)
+			}
+			if tt.exactMessage && statusErr.ErrStatus.Message != tt.wantMessage {
+				t.Errorf("message = %q, want %q", statusErr.ErrStatus.Message, tt.wantMessage)
 			}
 			if !strings.Contains(statusErr.ErrStatus.Message, tt.wantMessage) {
 				t.Errorf("message %q does not contain %q", statusErr.ErrStatus.Message, tt.wantMessage)

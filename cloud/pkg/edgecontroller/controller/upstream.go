@@ -1655,7 +1655,7 @@ func toAPIStatusError(err error) error {
 		return nil
 	}
 	var statusErr *errors.StatusError
-	if stderrors.As(err, &statusErr) {
+	if stderrors.As(err, &statusErr) && statusErr != nil {
 		if error(statusErr) == err {
 			return statusErr
 		}
