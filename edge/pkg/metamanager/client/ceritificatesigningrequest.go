@@ -127,6 +127,11 @@ func handleCertificatesSigningRequestResp(content []byte) (*v1.CertificateSignin
 	}
 
 	if reflect.DeepEqual(csrResp.Err, apierrors.StatusError{}) {
+		// A reply without an error must carry the CSR. An empty CSR means the
+		// request failed with an error that was lost on the way (older cloudcore).
+		if csrResp.Object == nil || csrResp.Object.Name == "" {
+			return nil, fmt.Errorf("invalid csr response: no error and no csr returned")
+		}
 		return csrResp.Object, nil
 	}
 	return csrResp.Object, &csrResp.Err
