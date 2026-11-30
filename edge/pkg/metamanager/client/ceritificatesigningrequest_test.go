@@ -397,7 +397,15 @@ func TestHandleCertificatesSigningRequestResp(t *testing.T) {
 	assert.Nil(csr)
 	assert.Equal("Test error", err.Error())
 
-	// Test case 3: Invalid JSON
+	// Test case 3: No error and an empty CSR, as an older cloudcore sends
+	// for a failed request whose error is not an API status error
+	emptyContent, _ := json.Marshal(CertificateSigningRequestResp{Object: &v1.CertificateSigningRequest{}})
+
+	csr, err = handleCertificatesSigningRequestResp(emptyContent)
+	assert.Error(err)
+	assert.Nil(csr)
+
+	// Test case 4: Invalid JSON
 	invalidContent := []byte("invalid json")
 
 	csr, err = handleCertificatesSigningRequestResp(invalidContent)
