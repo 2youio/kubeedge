@@ -505,11 +505,15 @@ func (e *edged) handlePodListFromMetaManager(content []byte, updatesChan chan<- 
 	}
 
 	var pods []*v1.Pod
+	var broken []string
 	for _, list := range lists {
 		var pod v1.Pod
 		err = json.Unmarshal([]byte(list), &pod)
 		if err != nil {
 			return err
+		}
+		if pod.Name == "" || pod.UID == "" {
+			broken = append(broken, pod.Namespace+"/"+pod.Name)
 		}
 
 		if filterPodByNodeName(&pod, e.nodeName) {
@@ -521,6 +525,12 @@ func (e *edged) handlePodListFromMetaManager(content []byte, updatesChan chan<- 
 
 			pods = append(pods, &pod)
 		}
+	}
+	// A pod row without a name or UID is damaged. A pod whose row was emptied
+	// drops out of this list, so kubelet stops it.
+	if len(broken) > 0 {
+		klog.Errorf("%d pod records in the local meta DB have no name or UID: %v; pods whose records are empty are left out of the pod list and stopped",
+			len(broken), broken)
 	}
 
 	updates := &kubelettypes.PodUpdate{Op: kubelettypes.SET, Pods: pods, Source: kubelettypes.ApiserverSource}
