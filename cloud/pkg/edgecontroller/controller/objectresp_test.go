@@ -102,11 +102,11 @@ func TestToAPIStatusError(t *testing.T) {
 			wantReason: metav1.StatusReasonConflict,
 		},
 		{
-			name:       "wrapped StatusError is unwrapped",
-			err:        fmt.Errorf("patch pod: %w", conflict),
-			wantSame:   conflict,
-			wantCode:   http.StatusConflict,
-			wantReason: metav1.StatusReasonConflict,
+			name:        "wrapped StatusError keeps its code and the wrapper's text",
+			err:         fmt.Errorf("patch pod: %w", conflict),
+			wantCode:    http.StatusConflict,
+			wantReason:  metav1.StatusReasonConflict,
+			wantMessage: "patch pod: " + conflict.Error(),
 		},
 		{
 			name:        "url.Error becomes an internal error",

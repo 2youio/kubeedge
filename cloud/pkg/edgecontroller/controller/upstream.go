@@ -1649,14 +1649,19 @@ func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.
 // reached) would arrive as an empty StatusError and be treated as success.
 // A wrapped *StatusError is unwrapped so that its code and reason (for example
 // NotFound or Conflict) still reach the edge, because JSON encodes the wrapper,
-// not the error it wraps.
+// not the error it wraps. The wrapper's text replaces the status message.
 func toAPIStatusError(err error) error {
 	if err == nil {
 		return nil
 	}
 	var statusErr *errors.StatusError
 	if stderrors.As(err, &statusErr) {
-		return statusErr
+		if error(statusErr) == err {
+			return statusErr
+		}
+		status := statusErr.Status()
+		status.Message = err.Error()
+		return &errors.StatusError{ErrStatus: status}
 	}
 	return errors.NewInternalError(err)
 }
