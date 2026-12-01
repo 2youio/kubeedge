@@ -17,6 +17,7 @@ limitations under the License.
 package informers
 
 import (
+	"context"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -27,10 +28,12 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
@@ -194,4 +197,32 @@ func TestGetInformerPairAfterSyncTimeout(t *testing.T) {
 	defer ifs.lock.Unlock()
 	assert.Same(t, informerPair, ifs.informersByGVR[fooGVR])
 	assert.NotContains(t, ifs.syncTimedOut, fooGVR)
+}
+
+// TestKubeInformerFactorySetsKind: built-in objects reach the cache with apiVersion and kind
+// set, so that nobody writes them into a cached object later (KEDEV-980).
+func TestKubeInformerFactorySetsKind(t *testing.T) {
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	listed := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "listed", Namespace: "default"}}
+	c := kubefake.NewSimpleClientset(listed)
+	factory := newKubeInformerFactory(c)
+	lister := factory.Core().V1().Secrets().Lister()
+	factory.Start(stopCh)
+	factory.WaitForCacheSync(stopCh)
+
+	watched := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "watched", Namespace: "default"}}
+	_, err := c.CoreV1().Secrets("default").Create(context.Background(), watched, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	for _, name := range []string{"listed", "watched"} {
+		var cached *v1.Secret
+		require.Eventually(t, func() bool {
+			cached, err = lister.Secrets("default").Get(name)
+			return err == nil
+		}, 5*time.Second, 10*time.Millisecond, name)
+		assert.Equal(t, "v1", cached.APIVersion, name)
+		assert.Equal(t, "Secret", cached.Kind, name)
+	}
 }
