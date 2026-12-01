@@ -564,7 +564,8 @@ func (uc *UpstreamController) createNode(nodeID, name string, node *v1.Node) (*v
 	node.Annotations[common.EdgeMappingCloudKey] = localIP
 	node, err = uc.kubeClient.CoreV1().Nodes().Create(utilcontext.WithEdgeNode(context.Background(), nodeID), node, metaV1.CreateOptions{})
 	if err == nil && len(kubernetesReversedLabels) > 0 {
-		patchBytes, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"labels": kubernetesReversedLabels}})
+		var patchBytes []byte
+		patchBytes, err = json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"labels": kubernetesReversedLabels}})
 		if err == nil {
 			node, err = uc.kubeClient.CoreV1().Nodes().Patch(context.TODO(), name, patchtypes.MergePatchType, patchBytes, metaV1.PatchOptions{})
 		}
@@ -1649,14 +1650,23 @@ func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.
 // reached) would arrive as an empty StatusError and be treated as success.
 // A wrapped *StatusError is unwrapped so that its code and reason (for example
 // NotFound or Conflict) still reach the edge, because JSON encodes the wrapper,
-// not the error it wraps.
+// not the error it wraps. The wrapper's text replaces the status message.
 func toAPIStatusError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if se, ok := err.(*errors.StatusError); ok && se == nil {
+		// A nil *StatusError panics in Error().
+		return errors.NewInternalError(stderrors.New("nil *StatusError"))
+	}
 	var statusErr *errors.StatusError
-	if stderrors.As(err, &statusErr) {
-		return statusErr
+	if stderrors.As(err, &statusErr) && statusErr != nil {
+		if error(statusErr) == err {
+			return statusErr
+		}
+		status := statusErr.Status()
+		status.Message = err.Error()
+		return &errors.StatusError{ErrStatus: status}
 	}
 	return errors.NewInternalError(err)
 }
