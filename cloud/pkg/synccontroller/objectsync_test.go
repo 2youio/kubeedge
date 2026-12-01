@@ -322,6 +322,42 @@ func TestManageObjectSync(t *testing.T) {
 	}
 }
 
+// TestReconcileObjectSyncSendsCopy: when no filter applies, the sync loop sends a copy of the
+// cached object, which other goroutines read (KEDEV-980).
+func TestReconcileObjectSyncSendsCopy(t *testing.T) {
+	beehiveContext.InitContext([]string{common.MsgCtxTypeChannel})
+	beehiveContext.AddModule(&common.ModuleInfo{ModuleName: modules.CloudHubModuleName, ModuleType: common.MsgCtxTypeChannel})
+	beehiveContext.AddModuleGroup(modules.CloudHubModuleName, modules.CloudHubModuleGroup)
+	client.DefaultGetRestMapper = func() (mapper meta.RESTMapper, err error) { return nil, nil }
+
+	ctrl := newSyncController(true)
+	ctrl.informerManager = informers.NewFakeInformerManager()
+	cached := &corev1.Pod{
+		TypeMeta:   v1.TypeMeta{Kind: "Pod", APIVersion: "v1"},
+		ObjectMeta: v1.ObjectMeta{Name: tf.TestPodName, Namespace: tf.TestNamespace, UID: tf.TestPodUID, ResourceVersion: "2"},
+	}
+	podInformerPair, _ := ctrl.informerManager.GetInformerPair(podGVR)
+	if err := podInformerPair.Informer.GetStore().Add(cached); err != nil {
+		t.Fatalf("add pod failed: %v", err)
+	}
+
+	go ctrl.reconcileObjectSync(tf.NewObjectSync(tf.NewTestPodResource(tf.TestPodName, tf.TestPodUID, "1"), "Pod"))
+	msg, err := beehiveContext.Receive(modules.CloudHubModuleName)
+	if err != nil {
+		t.Fatalf("receive failed: %v", err)
+	}
+	body, ok := msg.GetContent().(*corev1.Pod)
+	if !ok {
+		t.Fatalf("content is %T, want *corev1.Pod", msg.GetContent())
+	}
+	if body == cached {
+		t.Errorf("the body is the cached object, want a copy")
+	}
+	if !reflect.DeepEqual(body, cached) {
+		t.Errorf("body = %v, want %v", body, cached)
+	}
+}
+
 // keepNodeFilter keeps only the EndpointSlice endpoints on the target node.
 type keepNodeFilter struct{}
 
@@ -379,6 +415,22 @@ func TestFilterForNode(t *testing.T) {
 	cm := &corev1.ConfigMap{ObjectMeta: v1.ObjectMeta{Name: "cm", Namespace: "default"}}
 	if got := filterForNode(cm, corev1.SchemeGroupVersion.WithKind("ConfigMap"), node1); got != nil {
 		t.Errorf("expected no copy for an object no filter applies to, got %v", got)
+	}
+}
+
+// TestFilterForNodeKeepsCachedUnstructured: objects of dynamic informers are Unstructured, and
+// converting one to unstructured returns its own map, which belongs to the cache (KEDEV-980).
+func TestFilterForNodeKeepsCachedUnstructured(t *testing.T) {
+	cached := &unstructured.Unstructured{}
+	cached.SetName("allow-dns")
+	cached.SetNamespace("default")
+	cached.SetResourceVersion("7")
+	want := cached.DeepCopy()
+
+	filterForNode(cached, schema.GroupVersionKind{Group: "crd.projectcalico.org", Version: "v1", Kind: "NetworkPolicy"}, "node1")
+
+	if !reflect.DeepEqual(want.Object, cached.Object) {
+		t.Errorf("the cached object changed: %v, want %v", cached.Object, want.Object)
 	}
 }
 

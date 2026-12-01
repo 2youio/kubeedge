@@ -130,11 +130,6 @@ func (sctl *SyncController) gcOrphanedClusterObjectSyncImpl(sync *v1alpha1.Clust
 
 func sendClusterObjectSyncEvent(nodeName string, sync *v1alpha1.ClusterObjectSync, resourceType string,
 	objectResourceVersion string, obj interface{}) {
-	runtimeObj := obj.(runtime.Object)
-	if err := util.SetMetaType(runtimeObj); err != nil {
-		klog.Warningf("failed to set metatype :%v", err)
-	}
-
 	if sync.Status.ObjectResourceVersion == "" {
 		klog.Errorf("The ObjectResourceVersion is empty in status of clusterObjectSync: %s", sync.Name)
 		return
@@ -143,7 +138,14 @@ func sendClusterObjectSyncEvent(nodeName string, sync *v1alpha1.ClusterObjectSyn
 	if compareResourceVersionFunc(objectResourceVersion, sync.Status.ObjectResourceVersion) > 0 {
 		// trigger the update event
 		klog.V(4).Infof("The resourceVersion: %s of %s in K8s is greater than in edgenode: %s, send the update event", objectResourceVersion, resourceType, sync.Status.ObjectResourceVersion)
-		msg := buildSyncMessageFunc(nodeName, v2.NullNamespace, resourceType, sync.Spec.ObjectName, model.UpdateOperation, obj)
-		sendToEdge(commonconst.DefaultContextSendModuleName, *msg)
+		// obj is the informer's cached object: set the kind on a copy, so that the sync loop
+		// never writes into an object that cloudhub may be reading (KEDEV-980).
+		body := obj.(runtime.Object).DeepCopyObject()
+		if err := util.SetMetaType(body); err != nil {
+			klog.Warningf("failed to set metatype :%v", err)
+		}
+		if msg := buildSyncMessageFunc(nodeName, v2.NullNamespace, resourceType, sync.Spec.ObjectName, model.UpdateOperation, body); msg != nil {
+			sendToEdge(commonconst.DefaultContextSendModuleName, *msg)
+		}
 	}
 }

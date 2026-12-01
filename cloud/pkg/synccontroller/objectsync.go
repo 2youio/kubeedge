@@ -76,9 +76,12 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 	if !needsUpdate(sync, resourceType, object.GetResourceVersion()) {
 		return
 	}
-	var body interface{} = object
+	var body interface{}
 	if filtered := filterForNode(ret, gv.WithKind(kind), nodeName); filtered != nil {
 		body = filtered
+	} else {
+		// ret belongs to the informer cache: send a copy, as sendClusterObjectSyncEvent does (KEDEV-980).
+		body = ret.DeepCopyObject()
 	}
 	sendUpdate(nodeName, sync, resourceType, body)
 }
@@ -89,6 +92,10 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 // the endpoints of every NodeGroup. The edge then keeps that copy, because
 // dynamiccontroller's filtered copy has the same resourceVersion.
 func filterForNode(obj runtime.Object, gvk schema.GroupVersionKind, nodeName string) *unstructured.Unstructured {
+	// The converter returns an Unstructured's own map, which belongs to the informer cache.
+	if _, ok := obj.(runtime.Unstructured); ok {
+		obj = obj.DeepCopyObject()
+	}
 	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 	if err != nil {
 		klog.Errorf("failed to convert %s to unstructured: %v", gvk.Kind, err)
@@ -164,8 +171,9 @@ func needsUpdate(sync *v1alpha1.ObjectSync, resourceType, objectResourceVersion 
 }
 
 func sendUpdate(nodeName string, sync *v1alpha1.ObjectSync, resourceType string, obj interface{}) {
-	msg := buildSyncMessage(nodeName, sync.Namespace, resourceType, sync.Spec.ObjectName, model.UpdateOperation, obj)
-	beehiveContext.Send(commonconst.DefaultContextSendModuleName, *msg)
+	if msg := buildSyncMessage(nodeName, sync.Namespace, resourceType, sync.Spec.ObjectName, model.UpdateOperation, obj); msg != nil {
+		beehiveContext.Send(commonconst.DefaultContextSendModuleName, *msg)
+	}
 }
 
 // buildSyncMessage builds a resend of the sync loop. Only the edge's ACK updates or removes the
