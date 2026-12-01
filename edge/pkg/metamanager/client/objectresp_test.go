@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
-	"path/filepath"
 	"syscall"
 	"testing"
 
@@ -30,12 +29,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	"github.com/kubeedge/api/apis/componentconfig/edgecore/v1alpha2"
 	"github.com/kubeedge/beehive/pkg/core/model"
 	edgeapi "github.com/kubeedge/kubeedge/common/types"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao"
-	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao/dbclient"
-	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao/models"
 	"github.com/kubeedge/kubeedge/pkg/viaduct/pkg/translator"
 )
 
@@ -75,7 +71,7 @@ func storeMeta(t *testing.T, key, resType string, obj interface{}) string {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if err := dbclient.NewMetaService().InsertOrUpdate(&models.Meta{Key: key, Type: resType, Value: string(data)}); err != nil {
+	if err := dao.InsertOrUpdate(&dao.Meta{Key: key, Type: resType, Value: string(data)}); err != nil {
 		t.Fatalf("store %s: %v", key, err)
 	}
 	return string(data)
@@ -83,7 +79,7 @@ func storeMeta(t *testing.T, key, resType string, obj interface{}) string {
 
 func loadMeta(t *testing.T, key string) string {
 	t.Helper()
-	metas, err := dbclient.NewMetaService().QueryMeta("key", key)
+	metas, err := dao.QueryMeta("key", key)
 	if err != nil || len(*metas) != 1 {
 		t.Fatalf("query %s: err=%v, records=%v", key, err, metas)
 	}
@@ -91,16 +87,14 @@ func loadMeta(t *testing.T, key string) string {
 }
 
 // TestObjectRespErrors checks how the edge handles cloudcore replies for
-// failed requests. dao.Init opens the DB only once per test binary, so all
-// cases that need the DB run as subtests of this test.
+// failed requests, on the package's sqlite DB (see TestMain).
 func TestObjectRespErrors(t *testing.T) {
-	dao.Init(filepath.Join(t.TempDir(), "edgecore.db"), &v1alpha2.MetaManager{Enable: true})
+	useRealDB(t)
 
 	const (
-		podResource  = "default/podpatch/web-0"
-		podKey       = "default/pod/web-0"
-		nodeResource = "default/nodepatch/edge-1"
-		nodeKey      = "default/node/edge-1"
+		podResource = "default/podpatch/web-0"
+		podKey      = "default/pod/web-0"
+		nodeKey     = "default/node/edge-1"
 	)
 	pod := &corev1.Pod{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
@@ -174,7 +168,7 @@ func TestObjectRespErrors(t *testing.T) {
 		t.Run("node patch: "+tc.name, func(t *testing.T) {
 			before := storeMeta(t, nodeKey, model.ResourceTypeNode, node)
 
-			got, err := handleNodeResp(nodeResource, cloudReply(t, &corev1.Node{}, tc.err))
+			got, err := handleNodeResp(cloudReply(t, &corev1.Node{}, tc.err))
 			if err == nil {
 				t.Fatalf("expected an error, got success with node %q", got.Name)
 			}
@@ -184,24 +178,17 @@ func TestObjectRespErrors(t *testing.T) {
 		})
 	}
 
-	t.Run("node patch: success updates the local record", func(t *testing.T) {
-		storeMeta(t, nodeKey, model.ResourceTypeNode, node)
+	// On this branch a node patch reply is not written to the meta DB.
+	t.Run("node patch: success returns the node", func(t *testing.T) {
 		patched := node.DeepCopy()
 		patched.Status.Phase = corev1.NodeRunning
 
-		got, err := handleNodeResp(nodeResource, cloudReply(t, patched, nil))
+		got, err := handleNodeResp(cloudReply(t, patched, nil))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if got.Name != node.Name {
-			t.Errorf("unexpected node returned: %q", got.Name)
-		}
-		var stored corev1.Node
-		if err := json.Unmarshal([]byte(loadMeta(t, nodeKey)), &stored); err != nil {
-			t.Fatalf("unmarshal stored node: %v", err)
-		}
-		if stored.Name != node.Name || stored.Status.Phase != corev1.NodeRunning {
-			t.Errorf("local node record not updated: name=%q phase=%q", stored.Name, stored.Status.Phase)
+		if got.Name != node.Name || got.Status.Phase != corev1.NodeRunning {
+			t.Errorf("unexpected node returned: name=%q phase=%q", got.Name, got.Status.Phase)
 		}
 	})
 }
