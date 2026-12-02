@@ -380,7 +380,7 @@ func (keepNodeFilter) FilterResource(targetNode string, obj runtime.Object) {
 	_ = unstructured.SetNestedSlice(u.Object, kept, "endpoints")
 }
 
-func TestFilterForNode(t *testing.T) {
+func TestBodyForNode(t *testing.T) {
 	filter.Register(keepNodeFilter{})
 	defer filter.Unregister(keepNodeFilter{}.Name())
 
@@ -394,9 +394,9 @@ func TestFilterForNode(t *testing.T) {
 	}
 	gvk := discoveryv1.SchemeGroupVersion.WithKind("EndpointSlice")
 
-	got := filterForNode(slice, gvk, node1)
-	if got == nil {
-		t.Fatal("expected a filtered copy of the EndpointSlice")
+	got, ok := bodyForNode(slice, gvk, node1).(*unstructured.Unstructured)
+	if !ok {
+		t.Fatal("expected a filtered Unstructured copy of the EndpointSlice")
 	}
 	if got.GroupVersionKind() != gvk {
 		t.Errorf("kind = %v, want %v", got.GroupVersionKind(), gvk)
@@ -413,31 +413,36 @@ func TestFilterForNode(t *testing.T) {
 	}
 
 	cm := &corev1.ConfigMap{ObjectMeta: v1.ObjectMeta{Name: "cm", Namespace: "default"}}
-	if got := filterForNode(cm, corev1.SchemeGroupVersion.WithKind("ConfigMap"), node1); got != nil {
-		t.Errorf("expected no copy for an object no filter applies to, got %v", got)
+	gotCM, ok := bodyForNode(cm, corev1.SchemeGroupVersion.WithKind("ConfigMap"), node1).(*corev1.ConfigMap)
+	if !ok || gotCM == cm || !reflect.DeepEqual(gotCM, cm) {
+		t.Errorf("expected an unfiltered copy of the ConfigMap, got %v", gotCM)
 	}
 }
 
-// TestFilterForNodeKeepsCachedUnstructured: objects of dynamic informers are Unstructured, and
+// TestBodyForNodeKeepsCachedUnstructured: objects of dynamic informers are Unstructured, and
 // converting one to unstructured returns its own map, which belongs to the cache (KEDEV-980).
-func TestFilterForNodeKeepsCachedUnstructured(t *testing.T) {
+func TestBodyForNodeKeepsCachedUnstructured(t *testing.T) {
 	cached := &unstructured.Unstructured{}
 	cached.SetName("allow-dns")
 	cached.SetNamespace("default")
 	cached.SetResourceVersion("7")
 	want := cached.DeepCopy()
 
-	filterForNode(cached, schema.GroupVersionKind{Group: "crd.projectcalico.org", Version: "v1", Kind: "NetworkPolicy"}, "node1")
-
+	gvk := schema.GroupVersionKind{Group: "crd.projectcalico.org", Version: "v1", Kind: "NetworkPolicy"}
+	got, ok := bodyForNode(cached, gvk, "node1").(*unstructured.Unstructured)
+	if !ok || got == cached || got.GetName() != "allow-dns" || got.GroupVersionKind() != gvk {
+		t.Fatalf("expected an unfiltered copy with kind %v, got %v", gvk, got)
+	}
+	got.SetLabels(map[string]string{"changed": "true"})
 	if !reflect.DeepEqual(want.Object, cached.Object) {
 		t.Errorf("the cached object changed: %v, want %v", cached.Object, want.Object)
 	}
 }
 
-// TestFilterForNodeWhileFiltersRegister models cloudcore startup: beehive
+// TestBodyForNodeWhileFiltersRegister models cloudcore startup: beehive
 // starts every module in its own goroutine, so dynamiccontroller registers its
 // filters while synccontroller may already be filtering re-sent objects.
-func TestFilterForNodeWhileFiltersRegister(t *testing.T) {
+func TestBodyForNodeWhileFiltersRegister(t *testing.T) {
 	defer filter.Unregister(keepNodeFilter{}.Name())
 
 	node1 := "node1"
@@ -455,7 +460,7 @@ func TestFilterForNodeWhileFiltersRegister(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 1000; i++ {
-		filterForNode(slice, gvk, node1)
+		bodyForNode(slice, gvk, node1)
 	}
 	<-done
 }
