@@ -1,4 +1,4 @@
-FROM golang:1.22.9-alpine3.19 AS builder
+FROM golang:1.27.4-alpine3.24 AS builder
 
 ARG GO_LDFLAGS
 
@@ -8,14 +8,15 @@ RUN CGO_ENABLED=0 GO111MODULE=off go build -v -o /usr/local/bin/iptables-manager
     github.com/kubeedge/kubeedge/cloud/cmd/iptablesmanager
 
 
-FROM debian:12
+FROM alpine:3.24
 
 COPY --from=builder /usr/local/bin/iptables-manager /usr/local/bin/iptables-manager
 
-RUN apt-get update && apt-get -y install iptables
-
-# Switch the iptables mode from the default nft mode back to the legacy mode, refer to https://wiki.debian.org/iptables
-RUN update-alternatives --set iptables /usr/sbin/iptables-legacy \
-     && update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
+# Legacy iptables as the default instead of nft, as update-alternatives did on Debian
+RUN apk upgrade --no-cache \
+    && apk add --no-cache iptables iptables-legacy \
+    && for t in iptables ip6tables; do \
+        for s in "" -save -restore; do ln -sf xtables-legacy-multi /usr/sbin/$t$s; done; \
+    done
 
 ENTRYPOINT ["iptables-manager"]
