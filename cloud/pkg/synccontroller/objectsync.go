@@ -76,23 +76,34 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 	if !needsUpdate(sync, resourceType, object.GetResourceVersion()) {
 		return
 	}
-	var body interface{} = object
-	if filtered := filterForNode(ret, gv.WithKind(kind), nodeName); filtered != nil {
-		body = filtered
-	}
-	sendUpdate(nodeName, sync, resourceType, body)
+	sendUpdate(nodeName, sync, resourceType, bodyForNode(ret, gv.WithKind(kind), nodeName))
 }
 
-// filterForNode returns the copy of obj that dynamiccontroller would send to
-// nodeName, or nil when no dynamiccontroller filter applies to obj. Without it
-// an edge node that is behind gets the object unfiltered: for an EndpointSlice,
+// bodyForNode returns a copy of obj, which belongs to the informer cache, to
+// send to nodeName (KEDEV-980). When a dynamiccontroller filter applies to obj,
+// the copy is filtered as dynamiccontroller would filter it. Without that an
+// edge node that is behind gets the object unfiltered: for an EndpointSlice,
 // the endpoints of every NodeGroup. The edge then keeps that copy, because
 // dynamiccontroller's filtered copy has the same resourceVersion.
-func filterForNode(obj runtime.Object, gvk schema.GroupVersionKind, nodeName string) *unstructured.Unstructured {
-	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+func bodyForNode(obj runtime.Object, gvk schema.GroupVersionKind, nodeName string) runtime.Object {
+	// The converter returns an Unstructured's own map, so copy it first. That copy is
+	// also the unfiltered body, so it is not copied a second time.
+	var copied runtime.Object
+	src := obj
+	if _, ok := obj.(runtime.Unstructured); ok {
+		copied = obj.DeepCopyObject()
+		src = copied
+	}
+	unfiltered := func() runtime.Object {
+		if copied != nil {
+			return copied
+		}
+		return obj.DeepCopyObject()
+	}
+	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(src)
 	if err != nil {
 		klog.Errorf("failed to convert %s to unstructured: %v", gvk.Kind, err)
-		return nil
+		return unfiltered()
 	}
 	u := &unstructured.Unstructured{Object: content}
 	u.SetGroupVersionKind(gvk)
@@ -105,7 +116,7 @@ func filterForNode(obj runtime.Object, gvk schema.GroupVersionKind, nodeName str
 		}
 	}
 	if !needed {
-		return nil
+		return unfiltered()
 	}
 	filter.MessageFilter(u, nodeName)
 	return u
@@ -164,8 +175,9 @@ func needsUpdate(sync *v1alpha1.ObjectSync, resourceType, objectResourceVersion 
 }
 
 func sendUpdate(nodeName string, sync *v1alpha1.ObjectSync, resourceType string, obj interface{}) {
-	msg := buildSyncMessage(nodeName, sync.Namespace, resourceType, sync.Spec.ObjectName, model.UpdateOperation, obj)
-	beehiveContext.Send(commonconst.DefaultContextSendModuleName, *msg)
+	if msg := buildSyncMessage(nodeName, sync.Namespace, resourceType, sync.Spec.ObjectName, model.UpdateOperation, obj); msg != nil {
+		beehiveContext.Send(commonconst.DefaultContextSendModuleName, *msg)
+	}
 }
 
 // buildSyncMessage builds a resend of the sync loop. Only the edge's ACK updates or removes the

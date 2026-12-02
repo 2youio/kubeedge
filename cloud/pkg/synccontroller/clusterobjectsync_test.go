@@ -36,6 +36,7 @@ import (
 	"github.com/kubeedge/api/apis/reliablesyncs/v1alpha1"
 	edgeinformers "github.com/kubeedge/api/client/informers/externalversions"
 	"github.com/kubeedge/beehive/pkg/core/model"
+	cloudhubcommon "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/informers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 )
@@ -429,6 +430,56 @@ func TestSendClusterObjectSyncEventDirect(t *testing.T) {
 	// The resent update must be one the edge ACKs, or its record never moves forward (KEDEV-914).
 	assert.Equal(t, modules.DynamicControllerModuleName, sent.GetSource())
 	assert.Equal(t, model.UpdateOperation, sent.GetOperation())
+}
+
+// TestSendClusterObjectSyncEventKeepsCachedObject models the crash of KEDEV-980: cloudhub's
+// dispatcher reads the body of a resent update while the sync loop reaches the same cached
+// object through another node's ClusterObjectSync. Run it with -race.
+func TestSendClusterObjectSyncEventKeepsCachedObject(t *testing.T) {
+	backup := setupTest()
+	defer backup.restore()
+
+	cached := &unstructured.Unstructured{}
+	cached.SetAPIVersion("crd.projectcalico.org/v1")
+	cached.SetKind("IPAMBlock")
+	cached.SetName("10-64-0-0-26")
+	cached.SetResourceVersion("1000")
+	want := cached.DeepCopy()
+
+	sent := make(chan model.Message, 1)
+	sendToEdge = func(_ string, msg model.Message) {
+		select {
+		case sent <- msg:
+		default:
+		}
+	}
+	syncFor := func(node string) *v1alpha1.ClusterObjectSync {
+		return createTestSync(node+".uid-1", "10-64-0-0-26", "IPAMBlock", "crd.projectcalico.org/v1", "500")
+	}
+
+	sendClusterObjectSyncEvent("node1", syncFor("node1"), "ipamblock", "1000", cached)
+	msg := <-sent
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1000; i++ {
+			_, _ = cloudhubcommon.GetMessageDeletionTimestamp(&msg)
+		}
+	}()
+	for i := 0; i < 1000; i++ {
+		sendClusterObjectSyncEvent("node2", syncFor("node2"), "ipamblock", "1000", cached)
+	}
+	<-done
+
+	assert.Equal(t, want.Object, cached.Object, "the cached object must not change")
+	body, ok := msg.GetContent().(*unstructured.Unstructured)
+	if !ok {
+		t.Fatalf("content is %T, want *unstructured.Unstructured", msg.GetContent())
+	}
+	assert.NotSame(t, cached, body, "the body must be a copy, so that the check holds without -race")
+	assert.Equal(t, "IPAMBlock", body.GetKind())
+	assert.Equal(t, "crd.projectcalico.org/v1", body.GetAPIVersion())
 }
 
 func TestDeleteClusterObjectSyncFunc(t *testing.T) {
