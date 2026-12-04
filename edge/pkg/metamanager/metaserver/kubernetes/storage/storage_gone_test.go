@@ -43,6 +43,9 @@ type goneTest struct {
 	answer  cloudAnswer
 	stored  *unstructured.Unstructured
 	removed []runtime.Object
+	// recreated, if set, replaces the row while the request waits for the cloud, as a watch
+	// storing an object recreated under the same name would.
+	recreated *unstructured.Unstructured
 }
 
 func (g *goneTest) setUp(t *testing.T) (*REST, context.Context) {
@@ -65,6 +68,9 @@ func (g *goneTest) setUp(t *testing.T) (*REST, context.Context) {
 	t.Cleanup(patches.Reset)
 	patches.ApplyFunc(connect.IsConnected, func() bool { return true }).
 		ApplyFunc(beehiveContext.SendSync, func(string, model.Message, time.Duration) (model.Message, error) {
+			if g.recreated != nil {
+				g.stored = g.recreated
+			}
 			app := metaserver.Application{Status: metaserver.Approved}
 			switch g.answer {
 			case cloudOK:
@@ -113,6 +119,14 @@ func storedConfigMap() *unstructured.Unstructured {
 	return obj
 }
 
+// recreatedConfigMap is the ConfigMap recreated under the name of storedConfigMap.
+func recreatedConfigMap() *unstructured.Unstructured {
+	obj := storedConfigMap()
+	obj.SetUID("uid-new")
+	obj.SetResourceVersion("20")
+	return obj
+}
+
 func storedPod(node string) *unstructured.Unstructured {
 	obj := storedConfigMap()
 	obj.SetKind("Pod")
@@ -145,6 +159,7 @@ func TestREST_GetGone(t *testing.T) {
 		wantUID      string
 		wantRemoved  string
 		options      metav1.GetOptions
+		recreated    *unstructured.Unstructured
 	}{
 		{name: "cloud has the object", answer: cloudOK, stored: storedConfigMap(), wantUID: "uid-cm"},
 		{name: "cloud says not found", answer: cloudNotFound, stored: storedConfigMap(), wantNotFound: true, wantRemoved: "uid-cm"},
@@ -153,11 +168,12 @@ func TestREST_GetGone(t *testing.T) {
 		{name: "cloud unreachable, no row", answer: cloudUnreachable, wantNotFound: true},
 		{name: "this node's pod is left to the pod delete", answer: cloudNotFound, stored: storedPod("edge-node"), wantNotFound: true},
 		{name: "another node's pod", answer: cloudNotFound, stored: storedPod("other-node"), wantNotFound: true, wantRemoved: "uid-cm"},
+		{name: "row replaced while waiting for the cloud", answer: cloudNotFound, stored: storedConfigMap(), recreated: recreatedConfigMap(), wantNotFound: true, wantRemoved: "uid-cm"},
 		{name: "not found in a watch cache keeps the row", answer: cloudNotFound, stored: storedConfigMap(), wantNotFound: true, options: metav1.GetOptions{ResourceVersion: "0"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := &goneTest{answer: tt.answer, stored: tt.stored}
+			g := &goneTest{answer: tt.answer, stored: tt.stored, recreated: tt.recreated}
 			rest, ctx := g.setUp(t)
 
 			obj, err := rest.Get(ctx, "", &tt.options)
@@ -203,11 +219,13 @@ func TestREST_DeleteGone(t *testing.T) {
 		answer      cloudAnswer
 		stored      *unstructured.Unstructured
 		options     metav1.DeleteOptions
+		recreated   *unstructured.Unstructured
 		wantErr     bool
 		wantRemoved string
 	}{
 		{name: "deleted", answer: cloudOK, stored: storedConfigMap(), wantRemoved: "uid-cm"},
 		{name: "deleted, no row", answer: cloudOK},
+		{name: "deleted, row replaced while waiting for the cloud", answer: cloudOK, stored: storedConfigMap(), recreated: recreatedConfigMap(), wantRemoved: "uid-cm"},
 		{name: "already gone in the cloud", answer: cloudNotFound, stored: storedConfigMap(), wantErr: true, wantRemoved: "uid-cm"},
 		{name: "cloud unreachable", answer: cloudUnreachable, stored: storedConfigMap(), wantErr: true},
 		{name: "finalizers", answer: cloudOK, stored: withFinalizer},
@@ -223,7 +241,7 @@ func TestREST_DeleteGone(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := &goneTest{answer: tt.answer, stored: tt.stored}
+			g := &goneTest{answer: tt.answer, stored: tt.stored, recreated: tt.recreated}
 			rest, ctx := g.setUp(t)
 
 			_, _, err := rest.Delete(ctx, "", nil, &tt.options)
