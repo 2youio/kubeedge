@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -131,6 +132,9 @@ func (s *imitator) deleteStored(obj runtime.Object) (_ runtime.Object, removed, 
 	}
 	return stored, true, false, s.deleteNamespaceContents(obj, stored), nil
 }
+
+// ErrNoRow is Get's error when meta_v2 holds no row under the key.
+var ErrNoRow = errors.New("the server could not find the requested resource")
 
 // podGVR names pods. This node's pods are left out of deleteNamespaceContents: edged manages them.
 var podGVR = schema.GroupVersionResource{Version: "v1", Resource: "pods"}.String()
@@ -406,7 +410,7 @@ func (s *imitator) Get(_ context.Context, key string) (Resp, error) {
 		resp.Kvs = results
 		return resp, nil
 	default:
-		return Resp{}, fmt.Errorf("the server could not find the requested resource")
+		return Resp{}, ErrNoRow
 	}
 }
 func (s *imitator) List(_ context.Context, key string) (Resp, error) {
@@ -542,4 +546,18 @@ func parseResource(resource string) (string, string, string) {
 	default:
 	}
 	return resource, resType, resID
+}
+
+// DeleteGone removes the row of obj, the stored object, once the cloud has answered that it is
+// gone, and tells the watches as a delivered DELETE that removed a row does. Nothing else removes
+// the row of an object no watch on this node covers. A row now holding another UID stays.
+// The cloud's own DELETE then finds no row; as Inject says, a watcher without an informer may
+// see a second DELETED, and an informer drops it.
+func (s *imitator) DeleteGone(obj runtime.Object) {
+	obj, removed, _, contents, err := s.deleteStored(obj)
+	if err != nil || !removed {
+		return
+	}
+	watchhook.Trigger(watch.Event{Type: watch.Deleted, Object: obj}, false)
+	triggerDeleted(contents)
 }
