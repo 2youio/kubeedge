@@ -26,6 +26,8 @@ type Client interface {
 	// Inject the msg to the backend storage
 	Inject(msg model.Message)
 	InsertOrUpdateObj(ctx context.Context, obj runtime.Object) error
+	// DeleteGone removes the row of a stored object that the cloud says is gone
+	DeleteGone(obj runtime.Object)
 	InsertOrUpdatePassThroughObj(ctx context.Context, obj []byte, key string) error
 	GetPassThroughObj(ctx context.Context, key string) ([]byte, error)
 

@@ -60,7 +60,9 @@ func (s *store) watch(ctx context.Context, key string, opts storage.ListOptions,
 func (s *store) Get(ctx context.Context, key string, _ storage.GetOptions, objPtr runtime.Object) error {
 	resp, err := s.client.Get(context.TODO(), key)
 	if err != nil || len(*resp.Kvs) == 0 {
-		klog.Error(err)
+		if err != imitator.ErrNoRow {
+			klog.Error(err)
+		}
 		return err
 	}
 	return patchutil.DecodeStored(s.codec, (*resp.Kvs)[0].Value, objPtr.(*unstructured.Unstructured))

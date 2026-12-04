@@ -683,3 +683,72 @@ func TestInjectNamespaceDeleteRollsBack(t *testing.T) {
 		t.Errorf("meta_v2 holds %d rows of ns1, want all %d", rows, n)
 	}
 }
+
+// storeObj stores obj as a GET answered by the cloud does.
+func storeObj(t *testing.T, s *imitator, obj *unstructured.Unstructured) {
+	t.Helper()
+	if err := s.InsertOrUpdateObj(context.TODO(), obj); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The cloud answered that the object is gone (KEDEV-1133, KEDEV-1007): its row goes, and a watch
+// gets DELETED whatever its revision, as for a delivered DELETE that removed a row.
+func TestDeleteGoneRemovesRow(t *testing.T) {
+	s := newTestImitator(t)
+	cm := testObj("v1", "ConfigMap", "default", "settings", "uid-cm", "10")
+	storeObj(t, s, cm)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := s.Watch(ctx, "/core/v1/configmaps/default", 20)
+
+	go s.DeleteGone(cm)
+
+	e, ok := nextEvent(ch)
+	if !ok {
+		t.Fatal("watch got no event for the object the cloud no longer has")
+	}
+	if e.Type != watch.Deleted || e.Object.(*unstructured.Unstructured).GetName() != "settings" {
+		t.Errorf("event = %s %v, want DELETED of settings", e.Type, e.Object)
+	}
+	if keys := storedKeys(t); len(keys) != 0 {
+		t.Errorf("meta_v2 holds %v, want no rows", keys)
+	}
+}
+
+// The row holds an object recreated under the same name since the edge read the gone one: it stays.
+func TestDeleteGoneKeepsOtherUID(t *testing.T) {
+	s := newTestImitator(t)
+	storeObj(t, s, testObj("v1", "ConfigMap", "default", "settings", "uid-new", "30"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := s.Watch(ctx, "/core/v1/configmaps/default", 0)
+
+	go s.DeleteGone(testObj("v1", "ConfigMap", "default", "settings", "uid-old", "10"))
+
+	if e, ok := nextEvent(ch); ok {
+		t.Errorf("watch got %s for a gone object of another uid", e.Type)
+	}
+	if keys := storedKeys(t); len(keys) != 1 {
+		t.Errorf("meta_v2 holds %v, want the recreated object's row", keys)
+	}
+}
+
+// A gone Namespace takes the rows of its objects with it, except this node's pods.
+func TestDeleteGoneNamespaceRemovesContents(t *testing.T) {
+	s := newTestImitator(t)
+	fillNamespaces(s, "uid-ns1")
+
+	s.DeleteGone(testObj("v1", "Namespace", "", "ns1", "uid-ns1", "5"))
+
+	want := []string{
+		"/core/v1/pods/default/web-0",
+		"/core/v1/pods/ns1/web-0",
+		"/discovery.k8s.io/v1/endpointslices/ns2/echo-xyz",
+	}
+	if keys := storedKeys(t); !reflect.DeepEqual(keys, want) {
+		t.Errorf("meta_v2 holds %v, want %v", keys, want)
+	}
+}

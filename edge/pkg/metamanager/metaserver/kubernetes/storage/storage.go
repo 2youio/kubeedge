@@ -10,6 +10,7 @@ import (
 
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metainternalversion "k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -31,6 +32,7 @@ import (
 	"github.com/kubeedge/kubeedge/edge/pkg/edged/config"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/agent"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/common"
+	metaserverconfig "github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/config"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/kubernetes/storage/restful"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/kubernetes/storage/sqlite"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/kubernetes/storage/sqlite/imitator"
@@ -98,6 +100,9 @@ func decorateList(ctx context.Context, list runtime.Object) {
 
 func (r *REST) Get(ctx context.Context, _ string, options *metav1.GetOptions) (runtime.Object, error) {
 	info, _ := apirequest.RequestInfoFrom(ctx)
+	// Read before asking the cloud, so that its NotFound removes only this object's row,
+	// not one a watch stored meanwhile for an object recreated under the same name.
+	stored, storedErr := r.Store.Get(ctx, "", options)
 	// First try to get the object from remote cloud
 	obj, err := func() (runtime.Object, error) {
 		app, err := r.Agent.Generate(ctx, metaserver.Get, *options, nil)
@@ -124,7 +129,17 @@ func (r *REST) Get(ctx context.Context, _ string, options *metav1.GetOptions) (r
 		return obj, nil
 	}()
 
-	// If we get object from cloud failed, try to get the object from the local metaManager
+	// The cloud says the object is gone: the row must not serve it any longer (KEDEV-1007).
+	// A GET with a resourceVersion may be answered from a lagging watch cache, so it keeps the row.
+	if errors.IsNotFound(err) {
+		if storedErr == nil && options.ResourceVersion == "" {
+			deleteGone(stored)
+		}
+		return nil, err
+	}
+
+	// If we get object from cloud failed, try to get the object from the local metaManager.
+	// Read again: a watch may have changed the row while the request waited for the cloud.
 	if err != nil {
 		obj, err = r.Store.Get(ctx, "", options) // name is needless, we get all key information from ctx
 		if err != nil {
@@ -279,14 +294,67 @@ func (r *REST) Delete(ctx context.Context, _ string, _ rest.ValidateObjectFunc, 
 		klog.Errorf("[metaserver/reststorage] failed to generate application: %v", err)
 		return nil, false, err
 	}
+	// No watch may cover the object, so nothing else would remove its row (KEDEV-1133).
+	stored, storedErr := r.Store.Get(ctx, "", &metav1.GetOptions{})
 	err = r.Agent.Apply(app)
 	defer app.Close()
 	if err != nil {
+		if errors.IsNotFound(err) && storedErr == nil {
+			deleteGone(stored)
+		}
 		klog.Errorf("[metaserver/reststorage] failed to delete (%v) through cloud", key)
 		return nil, false, err
 	}
+	if storedErr == nil && goneOnDelete(stored, options) {
+		deleteGone(stored)
+	}
 	klog.Infof("[metaserver/reststorage] successfully delete (%v) through cloud", key)
 	return nil, true, nil
+}
+
+// deleteGone removes the row of stored, read before the request, once the cloud has answered
+// that the object is gone. This node's pods are left to the pod delete that edged handles.
+func deleteGone(stored runtime.Object) {
+	obj, ok := stored.(*unstructured.Unstructured)
+	if !ok {
+		return
+	}
+	if gvk := obj.GroupVersionKind(); gvk.Group == "" && gvk.Kind == "Pod" {
+		if node, _, _ := unstructured.NestedString(obj.Object, "spec", "nodeName"); node == metaserverconfig.Config.NodeName {
+			return
+		}
+	}
+	imitator.DefaultV2Client.DeleteGone(obj)
+}
+
+// goneOnDelete reports whether a delete the cloud accepted removed stored at once. Otherwise the
+// object stays until finalizers, dependents or the kubelet let it go, and so does its row.
+func goneOnDelete(stored runtime.Object, options *metav1.DeleteOptions) bool {
+	if options != nil {
+		if len(options.DryRun) > 0 || (options.OrphanDependents != nil && *options.OrphanDependents) {
+			return false
+		}
+		if p := options.PropagationPolicy; p != nil && *p != metav1.DeletePropagationBackground {
+			return false
+		}
+	}
+	accessor, err := meta.Accessor(stored)
+	if err != nil || len(accessor.GetFinalizers()) > 0 {
+		return false
+	}
+	gvk := stored.GetObjectKind().GroupVersionKind()
+	if orphansByDefault(gvk) && (options == nil || (options.PropagationPolicy == nil && options.OrphanDependents == nil)) {
+		return false
+	}
+	// A Namespace waits for its contents to go, and a pod's delete is graceful.
+	return gvk.Group != "" || (gvk.Kind != "Namespace" && gvk.Kind != "Pod")
+}
+
+// orphansByDefault reports whether the apiserver orphans gvk's dependents when a delete names no
+// policy: it then adds the orphan finalizer, and the object stays until the GC removes it.
+func orphansByDefault(gvk schema.GroupVersionKind) bool {
+	return gvk == schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"} ||
+		gvk == schema.GroupVersionKind{Version: "v1", Kind: "ReplicationController"}
 }
 
 func (r *REST) Update(ctx context.Context, _ string, objInfo rest.UpdatedObjectInfo, _ rest.ValidateObjectFunc, _ rest.ValidateObjectUpdateFunc, _ bool, options *metav1.UpdateOptions) (runtime.Object, bool, error) {
