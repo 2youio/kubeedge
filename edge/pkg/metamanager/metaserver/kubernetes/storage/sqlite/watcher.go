@@ -44,6 +44,8 @@ const (
 	// We have set a buffer in order to reduce times of context switches.
 	incomingBufSize = 100
 	outgoingBufSize = 100
+	// maxQueued is how many events may come while a client reads the existing objects.
+	maxQueued = 1000
 )
 
 type watcher struct {
@@ -88,13 +90,15 @@ func (wc *watchChan) Receive(e watch.Event) error {
 // If recursive is true, it watches any children and directories under the key, excluding the root key itself.
 // pred must be non-nil. Only if pred matches the change, it will be returned.
 func (w *watcher) Watch(ctx context.Context, key string, rev int64, recursive bool, pred storage.SelectionPredicate) (watch.Interface, error) {
-	// TODO: support rev != 0
+	// TODO: support rev != 0. REST.Watch makes a client that may have missed events list again.
 	if rev != 0 {
-		klog.Warningf("base storage now only support rev == 0, but get rev == %v, force set to 0!", rev)
+		klog.V(4).Infof("watch %s from revision %v replays all objects", key, rev)
 		rev = 0
 	}
 	wc := w.createWatchChan(ctx, key, rev, recursive, pred)
-	go wc.run()
+	// Take events before reading the rows, or a delete between the two would be lost.
+	events := w.client.Watch(wc.ctx, key, w.client.GetRevision()+1)
+	go wc.run(events)
 	return wc, nil
 }
 
@@ -117,9 +121,9 @@ func (w *watcher) createWatchChan(ctx context.Context, key string, rev int64, re
 	wc.ctx, wc.cancel = context.WithCancel(ctx)
 	return wc
 }
-func (wc *watchChan) run() {
+func (wc *watchChan) run(events <-chan watch.Event) {
 	watchClosedCh := make(chan struct{})
-	go wc.startWatching(watchClosedCh)
+	go wc.startWatching(events, watchClosedCh)
 
 	var resultChanWG sync.WaitGroup
 	resultChanWG.Add(1)
@@ -225,22 +229,53 @@ func logWatchChannelErr(err error) {
 
 // startWatching does:
 // - get current objects if initialRev=0; set initialRev to current rev
-// - watch on given key and send events to process.
-func (wc *watchChan) startWatching(watchClosedCh chan struct{}) {
+// - send events, registered before the objects were read, to process.
+func (wc *watchChan) startWatching(events <-chan watch.Event, watchClosedCh chan struct{}) {
 	klog.Infof("start watching, rev:%v", wc.initialRev)
+	var queued []watch.Event
 	if wc.initialRev == 0 {
-		if err := wc.sync(); err != nil {
+		synced := make(chan error, 1)
+		go func() { synced <- wc.sync() }()
+		var err error
+		queued, err = queueUntil(synced, events)
+		if err != nil {
 			klog.Errorf("failed to sync with latest state: %v", err)
 			wc.sendError(err)
+			// An event waiting for this watch would block all the others.
+			for range events {
+			}
 			return
 		}
 	}
-	wch := wc.watcher.client.Watch(wc.ctx, wc.key, uint64(wc.initialRev+1))
-	for wres := range wch {
+	for i := range queued {
+		wc.sendEvent(&queued[i])
+	}
+	for wres := range events {
 		wc.sendEvent(&wres)
 	}
 	wc.sendError(fmt.Errorf("stop to watch sqlite/meta_v2"))
 	close(watchClosedCh)
+}
+
+// queueUntil takes the events that come before done, so that a client slow to read the objects
+// does not block the events of all the other watches. It returns what done got, or an error if
+// too many come.
+func queueUntil(done <-chan error, events <-chan watch.Event) ([]watch.Event, error) {
+	var queued []watch.Event
+	for {
+		select {
+		case err := <-done:
+			return queued, err
+		case e, ok := <-events:
+			if !ok {
+				return queued, <-done
+			}
+			if len(queued) == maxQueued {
+				return nil, fmt.Errorf("%d events came before the client read the objects", maxQueued)
+			}
+			queued = append(queued, e)
+		}
+	}
 }
 
 // processEvent processes events from etcd watcher and sends results to resultChan.

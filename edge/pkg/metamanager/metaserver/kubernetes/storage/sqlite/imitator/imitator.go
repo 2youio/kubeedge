@@ -64,8 +64,8 @@ func (s *imitator) Inject(msg model.Message) {
 			// the row was in each watch's list, and the resourceVersion can be below a watch
 			// opened after the deletion in the cloud (a DELETE that waited in cloudhub behind an
 			// un-ACKed update, or the stored object swapped in for a DELETE without
-			// resourceVersion). Older watches see the RV go back, harmless while metaserver
-			// ignores the RV a client resumes from (watcher.go forces 0).
+			// resourceVersion). Older watches see the RV go back, harmless because a client
+			// that resumes from any event's RV lists again, or else gets all rows (REST.Watch).
 			//
 			// Any other DELETED is filtered by resourceVersion, as before. One that found no row
 			// still reaches the watches opened before its resourceVersion, because a client may
@@ -354,7 +354,7 @@ func (s *imitator) insertOrReplaceMetaV2Locked(m v2.MetaV2, objRv uint64) error 
 		}
 		_, err = dbm.DBAccess.Raw("INSERT OR REPLACE INTO meta_v2 (key, groupversionresource, namespace,name,resourceversion,value) VALUES (?,?,?,?,?,?)", m.Key, m.GroupVersionResource, m.Namespace, m.Name, m.ResourceVersion, m.Value).Exec()
 	}
-	if objRv > s.GetRevision() {
+	if objRv > s.revision {
 		s.SetRevision(objRv)
 	}
 	klog.V(4).Infof("[metaserver]successfully insert or update obj:%v", m.Key)
@@ -433,6 +433,8 @@ func (s *imitator) List(_ context.Context, key string) (Resp, error) {
 }
 
 func (s *imitator) GetRevision() uint64 {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
 	return s.revision
 }
 
