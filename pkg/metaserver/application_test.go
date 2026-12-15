@@ -17,7 +17,6 @@ limitations under the License.
 package metaserver
 
 import (
-	"context"
 	"crypto/sha256"
 	"fmt"
 	"sync"
@@ -33,7 +32,6 @@ import (
 
 func TestNewApplication(t *testing.T) {
 	cases := []struct {
-		ctx         context.Context
 		key         string
 		verb        ApplicationVerb
 		nodename    string
@@ -42,7 +40,6 @@ func TestNewApplication(t *testing.T) {
 		reqBody     interface{}
 	}{
 		{
-			ctx:         context.TODO(),
 			key:         "key1",
 			verb:        "GET",
 			nodename:    "node1",
@@ -51,7 +48,6 @@ func TestNewApplication(t *testing.T) {
 			reqBody:     nil,
 		},
 		{
-			ctx:         context.TODO(),
 			key:         "key2",
 			verb:        "POST",
 			nodename:    "node2",
@@ -60,7 +56,6 @@ func TestNewApplication(t *testing.T) {
 			reqBody:     []byte(`{"field-one":"value-one"}`),
 		},
 		{
-			ctx:         context.TODO(),
 			key:         "key3",
 			verb:        "PUT",
 			nodename:    "node3",
@@ -71,7 +66,7 @@ func TestNewApplication(t *testing.T) {
 	}
 
 	for _, test := range cases {
-		app, err := NewApplication(test.ctx, test.key, test.verb, test.nodename, test.subresource, test.option, test.reqBody)
+		app, err := NewApplication(test.key, test.verb, test.nodename, test.subresource, test.option, test.reqBody)
 		assert.NoError(t, err)
 		assert.Equal(t, test.key, app.Key)
 		assert.Equal(t, test.verb, app.Verb)
@@ -501,59 +496,6 @@ func TestToBytes(t *testing.T) {
 	}
 }
 
-func TestCancel(t *testing.T) {
-	// Test case 1: Normal case with valid context and cancel function
-	ctx, cancel := context.WithCancel(context.Background())
-	app := Application{
-		ctx:    ctx,
-		cancel: cancel,
-	}
-
-	// Verify canceling works when cancel function is provided
-	app.Cancel()
-	select {
-	case <-ctx.Done():
-		// This is the expected path - context should be canceled
-	default:
-		t.Error("Context was not canceled")
-	}
-
-	// Test case 2: Edge case - application with nil cancel function
-	app = Application{
-		cancel: nil,
-	}
-	app.Cancel()
-}
-
-func TestReset(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	app := Application{
-		ctx:      ctx,
-		cancel:   cancel,
-		Reason:   "some reason",
-		RespBody: []byte(`{"some":"data"}`),
-	}
-
-	app.Reset()
-
-	select {
-	case <-ctx.Done():
-	default:
-		t.Error("Old context was not canceled")
-	}
-
-	select {
-	case <-app.ctx.Done():
-		t.Error("New context should not be canceled")
-	default:
-	}
-
-	assert.Empty(t, app.Reason)
-	assert.Empty(t, app.RespBody)
-	assert.NotNil(t, app.ctx)
-	assert.NotNil(t, app.cancel)
-}
-
 func TestAddAndClose(t *testing.T) {
 	app := Application{
 		countLock: &sync.Mutex{},
@@ -604,36 +546,4 @@ func TestLastCloseTime(t *testing.T) {
 	}
 	result3 := app3.LastCloseTime()
 	assert.Equal(t, expectedTime, result3)
-}
-
-func TestWait(t *testing.T) {
-	// Test case 1: Normal case - Wait should block until context is canceled
-	ctx, cancel := context.WithCancel(context.Background())
-	app := Application{
-		ctx:    ctx,
-		cancel: cancel,
-	}
-
-	// Cancel the context in a goroutine to unblock Wait
-	go func() {
-		cancel()
-	}()
-
-	// Wait should return once the context is canceled
-	app.Wait()
-
-	// Verify that the context is indeed done
-	select {
-	case <-ctx.Done():
-		// This is the expected path
-	default:
-		t.Error("Context should be done")
-	}
-
-	// Test case 2: Edge case - application with nil context
-	app = Application{
-		ctx: nil,
-	}
-	// Should not block or panic when context is nil
-	app.Wait()
 }
