@@ -17,7 +17,6 @@ limitations under the License.
 package metaserver
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -30,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/klog/v2"
 
-	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
 )
@@ -57,8 +55,8 @@ type Application struct {
 	Reason   string // why in this status
 	Error    apierrors.StatusError
 
-	ctx    context.Context // to end app.Wait
-	cancel context.CancelFunc
+	// applyLock serializes applying the application, which identical watches share
+	applyLock *sync.Mutex
 
 	// count the number of current citations
 	count     uint64
@@ -67,7 +65,7 @@ type Application struct {
 	Timestamp time.Time
 }
 
-func NewApplication(ctx context.Context, key string, verb ApplicationVerb, nodename, subresource string, option interface{}, reqBody interface{}) (*Application, error) {
+func NewApplication(key string, verb ApplicationVerb, nodename, subresource string, option interface{}, reqBody interface{}) (*Application, error) {
 	var v1 metav1.ListOptions
 	if internal, ok := option.(metainternalversion.ListOptions); ok {
 		err := metainternalversion.Convert_internalversion_ListOptions_To_v1_ListOptions(&internal, &v1, nil)
@@ -77,7 +75,6 @@ func NewApplication(ctx context.Context, key string, verb ApplicationVerb, noden
 		}
 		option = v1
 	}
-	ctx2, cancel := context.WithCancel(ctx)
 	app := &Application{
 		Key:         key,
 		Verb:        verb,
@@ -86,8 +83,7 @@ func NewApplication(ctx context.Context, key string, verb ApplicationVerb, noden
 		Status:      PreApplying,
 		Option:      ToBytes(option),
 		ReqBody:     ToBytes(reqBody),
-		ctx:         ctx2,
-		cancel:      cancel,
+		applyLock:   &sync.Mutex{},
 		count:       0,
 		countLock:   &sync.Mutex{},
 		Timestamp:   time.Time{},
@@ -157,30 +153,17 @@ func (a *Application) Namespace() string {
 	return ns
 }
 
-func (a *Application) Cancel() {
-	if a.cancel != nil {
-		a.cancel()
-	}
+// LockApply must be held while the application is sent and its result is read
+func (a *Application) LockApply() {
+	a.applyLock.Lock()
+}
+
+func (a *Application) UnlockApply() {
+	a.applyLock.Unlock()
 }
 
 func (a *Application) GetStatus() ApplicationStatus {
 	return a.Status
-}
-
-// Wait the result of application after it is applied by application agent
-func (a *Application) Wait() {
-	if a.ctx != nil {
-		<-a.ctx.Done()
-	}
-}
-
-func (a *Application) Reset() {
-	if a.ctx != nil && a.cancel != nil {
-		a.cancel()
-	}
-	a.ctx, a.cancel = context.WithCancel(beehiveContext.GetContext())
-	a.Reason = ""
-	a.RespBody = []byte{}
 }
 
 func (a *Application) Add() {

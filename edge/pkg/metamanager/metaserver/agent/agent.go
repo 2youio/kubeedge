@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	apirequest "k8s.io/apiserver/pkg/endpoints/request"
@@ -42,7 +43,8 @@ var DefaultAgent = NewApplicationAgent()
 
 // Agent used for generating application and do apply
 type Agent struct {
-	Applications sync.Map //store struct application
+	// Applications stores the watch applications. Other requests are never shared.
+	Applications sync.Map
 	// watchSyncQueue store the watch request sync message
 	watchSyncQueue workqueue.RateLimitingInterface
 }
@@ -76,11 +78,16 @@ func (a *Agent) Generate(ctx context.Context, verb metaserver.ApplicationVerb, o
 
 	info, _ := apirequest.RequestInfoFrom(ctx)
 
-	app, err := metaserver.NewApplication(ctx, key, verb, metaserverconfig.Config.NodeName, info.Subresource, option, obj)
+	app, err := metaserver.NewApplication(key, verb, metaserverconfig.Config.NodeName, info.Subresource, option, obj)
 	if err != nil {
 		return nil, err
 	}
-	store, ok := a.Applications.LoadOrStore(app.Identifier(), app)
+	id := app.Identifier()
+	// A shared answer may be older than the request, so only watches share an application.
+	if verb != metaserver.Watch {
+		return app, nil
+	}
+	store, ok := a.Applications.LoadOrStore(id, app)
 	if ok {
 		app = store.(*metaserver.Application)
 		app.Add()
@@ -90,38 +97,33 @@ func (a *Agent) Generate(ctx context.Context, verb metaserver.ApplicationVerb, o
 }
 
 func (a *Agent) Apply(app *metaserver.Application) error {
-	store, ok := a.Applications.Load(app.Identifier())
-	if !ok {
-		return fmt.Errorf("application %v has not been registered to agent", app.String())
+	if app.Verb == metaserver.Watch {
+		store, ok := a.Applications.Load(app.Identifier())
+		if !ok {
+			return fmt.Errorf("application %v has not been registered to agent", app.String())
+		}
+		app = store.(*metaserver.Application)
 	}
-	app = store.(*metaserver.Application)
+	// Identical watches share app: one sends it, the others wait here and take its result.
+	app.LockApply()
+	defer app.UnlockApply()
 	switch app.GetStatus() {
-	case metaserver.PreApplying:
-		go a.doApply(app)
-	case metaserver.Completed:
-		app.Reset()
-		go a.doApply(app)
-	case metaserver.Rejected:
-		return &app.Error
-	case metaserver.Failed:
-		return errors.New(app.Reason)
+	case metaserver.PreApplying, metaserver.Completed:
+		a.doApply(app)
+	}
+	switch app.GetStatus() {
 	case metaserver.Approved:
 		return nil
-	case metaserver.InApplying:
-		//continue
-	}
-	app.Wait()
-	if app.GetStatus() == metaserver.Rejected {
+	case metaserver.Rejected:
 		return &app.Error
-	}
-	if app.GetStatus() != metaserver.Approved {
+	default:
 		return errors.New(app.Reason)
 	}
-	return nil
 }
 
 func (a *Agent) doApply(app *metaserver.Application) {
-	defer app.Cancel()
+	// a retried watch must not carry the result of its last attempt
+	app.Reason, app.Error, app.RespBody = "", apierrors.StatusError{}, nil
 	// encapsulate as a message
 	app.Status = metaserver.InApplying
 	msg := model.NewMessage("").SetRoute(metaserver.MetaServerSource, modules.DynamicControllerModuleGroup).FillBody(app)
@@ -220,7 +222,16 @@ func (a *Agent) listWatchApplications() map[string]metaserver.Application {
 			return true
 		}
 
-		watchApps[app.ID] = *app
+		// Only the request: cloudcore needs no more, and the result may be changing now.
+		watchApps[app.ID] = metaserver.Application{
+			ID:          app.ID,
+			Key:         app.Key,
+			Verb:        app.Verb,
+			Nodename:    app.Nodename,
+			Option:      app.Option,
+			ReqBody:     app.ReqBody,
+			Subresource: app.Subresource,
+		}
 		return true
 	})
 

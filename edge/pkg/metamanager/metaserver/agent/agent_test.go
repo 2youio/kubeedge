@@ -20,8 +20,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,7 +73,7 @@ func TestApplicationGC(t *testing.T) {
 
 			connect.SetConnected(true)
 
-			app, err := a.Generate(ctx, "get", metav1.GetOptions{}, nil)
+			app, err := a.Generate(ctx, metaserver.Watch, metav1.ListOptions{Watch: true}, nil)
 			if err != nil {
 				t.Fatalf("Unexpected error generating application: %v", err)
 			}
@@ -156,7 +158,11 @@ func TestGenerate(t *testing.T) {
 					t.Error("Expected application but got nil")
 				} else {
 					stored, ok := a.Applications.Load(app.Identifier())
-					if !ok {
+					if tt.verb != metaserver.Watch {
+						if ok {
+							t.Error("Only watch applications may be stored and shared")
+						}
+					} else if !ok {
 						t.Error("Application not stored")
 					} else if stored != app {
 						t.Error("Stored application doesn't match returned application")
@@ -174,7 +180,7 @@ func TestApplyWithRejectedStatus(t *testing.T) {
 
 	connect.SetConnected(true)
 
-	app, err := agent.Generate(ctx, "get", metav1.GetOptions{}, nil)
+	app, err := agent.Generate(ctx, metaserver.Watch, metav1.ListOptions{Watch: true}, nil)
 	if err != nil {
 		t.Fatalf("Unexpected error generating application: %v", err)
 	}
@@ -202,7 +208,7 @@ func TestApplyWithFailedStatus(t *testing.T) {
 
 	connect.SetConnected(true)
 
-	app, err := agent.Generate(ctx, "get", metav1.GetOptions{}, nil)
+	app, err := agent.Generate(ctx, metaserver.Watch, metav1.ListOptions{Watch: true}, nil)
 	if err != nil {
 		t.Fatalf("Unexpected error generating application: %v", err)
 	}
@@ -225,7 +231,7 @@ func TestApplyWithApprovedStatus(t *testing.T) {
 
 	connect.SetConnected(true)
 
-	app, err := agent.Generate(ctx, "get", metav1.GetOptions{}, nil)
+	app, err := agent.Generate(ctx, metaserver.Watch, metav1.ListOptions{Watch: true}, nil)
 	if err != nil {
 		t.Fatalf("Unexpected error generating application: %v", err)
 	}
@@ -250,10 +256,6 @@ func TestDoApplyWithSendSyncError(t *testing.T) {
 		t.Fatalf("Unexpected error generating application: %v", err)
 	}
 	app.Status = metaserver.PreApplying
-
-	cancelPatch := gomonkey.ApplyMethod(app, "Cancel", func(_ *metaserver.Application) {
-	})
-	defer cancelPatch.Reset()
 
 	sendSyncError := errors.New("send sync error")
 	sendSyncPatch := gomonkey.ApplyFunc(beehiveContext.SendSync,
@@ -302,6 +304,46 @@ func TestListWatchApplications(t *testing.T) {
 
 	if _, found := watchApps[nonWatchApp.ID]; found {
 		t.Errorf("Non-watch app should not be in result")
+	}
+}
+
+// A watch sync can run while a watch is being applied. It sends the request, never a half-written result.
+func TestListWatchApplicationsDuringApply(t *testing.T) {
+	setupTestEnvironment()
+	connect.SetConnected(true)
+	sendSyncPatch := gomonkey.ApplyFunc(beehiveContext.SendSync, mockSendSync)
+	defer sendSyncPatch.Reset()
+
+	a := &Agent{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			app, err := a.Generate(createTestRequestContext(), metaserver.Watch, metav1.ListOptions{Watch: true}, nil)
+			if err != nil {
+				t.Errorf("Unexpected error generating application: %v", err)
+				return
+			}
+			if err := a.Apply(app); err != nil {
+				t.Errorf("Unexpected error applying application: %v", err)
+			}
+			app.Close()
+		}
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+		}
+		for id, app := range a.listWatchApplications() {
+			if app.ID != id || app.Key == "" || len(app.Option) == 0 {
+				t.Fatalf("Expected the whole request of %s but got %+v", id, app)
+			}
+			if app.Status != "" || app.Reason != "" {
+				t.Fatalf("Expected no result in a watch sync but got %+v", app)
+			}
+		}
 	}
 }
 
@@ -455,7 +497,7 @@ func TestAgentApplicationLifecycle(t *testing.T) {
 			a := NewApplicationAgent()
 			ctx := createTestRequestContext()
 
-			app, err := a.Generate(ctx, "get", metav1.GetOptions{}, nil)
+			app, err := a.Generate(ctx, metaserver.Watch, metav1.ListOptions{Watch: true}, nil)
 			if err != nil {
 				t.Fatalf("Failed to generate application: %v", err)
 			}
@@ -638,7 +680,7 @@ func TestAgentCloseApplication(t *testing.T) {
 		})
 	defer sendSyncPatch.Reset()
 
-	app, err := a.Generate(ctx, "get", metav1.GetOptions{}, nil)
+	app, err := a.Generate(ctx, "watch", metav1.ListOptions{Watch: true}, nil)
 	if err != nil {
 		t.Fatalf("Unexpected error generating application: %v", err)
 	}
@@ -653,6 +695,121 @@ func TestAgentCloseApplication(t *testing.T) {
 	_, exists = a.Applications.Load(app.Identifier())
 	if exists {
 		t.Errorf("Application not removed after CloseApplication")
+	}
+}
+
+// A GET sent while an identical one is in flight must not take its older answer (KEDEV-1145).
+func TestConcurrentGetsAreNotShared(t *testing.T) {
+	setupTestEnvironment()
+	connect.SetConnected(true)
+
+	firstSent, releaseFirst := make(chan struct{}), make(chan struct{})
+	var sent int32
+	sendSyncPatch := gomonkey.ApplyFunc(beehiveContext.SendSync,
+		func(module string, message model.Message, _ time.Duration) (model.Message, error) {
+			// The agent of an earlier test may still sync its watches.
+			if message.GetOperation() == metaserver.WatchAppSync || message.GetResource() == metaserver.WatchAppSync {
+				return mockSendSync(module, message, 0)
+			}
+			n := atomic.AddInt32(&sent, 1)
+			if n == 1 {
+				close(firstSent)
+				<-releaseFirst
+			}
+			resp := model.NewMessage("").SetRoute(module, module)
+			resp.Content = &metaserver.Application{Status: metaserver.Approved, RespBody: []byte(strconv.Itoa(int(n)))}
+			return *resp, nil
+		})
+	defer sendSyncPatch.Reset()
+
+	a := &Agent{}
+	get := func() string {
+		app, err := a.Generate(createTestRequestContext(), metaserver.Get, metav1.GetOptions{}, nil)
+		if err != nil {
+			t.Errorf("Unexpected error generating application: %v", err)
+			return ""
+		}
+		defer app.Close()
+		if err := a.Apply(app); err != nil {
+			t.Errorf("Unexpected error applying application: %v", err)
+		}
+		return string(app.RespBody)
+	}
+
+	first := make(chan string, 1)
+	go func() { first <- get() }()
+	<-firstSent
+	for want := 2; want <= 4; want++ {
+		if got := get(); got != strconv.Itoa(want) {
+			t.Errorf("Expected the cloud's current answer %d but got %q", want, got)
+		}
+	}
+	close(releaseFirst)
+	if got := <-first; got != "1" {
+		t.Errorf("Expected the first GET to get its own answer 1 but got %q", got)
+	}
+}
+
+// Identical watches that retry a failed one together are sent once, and none of them hangs.
+func TestConcurrentWatchesShareOneRequest(t *testing.T) {
+	setupTestEnvironment()
+	connect.SetConnected(true)
+
+	var sent int32
+	sendSyncPatch := gomonkey.ApplyFunc(beehiveContext.SendSync,
+		func(module string, message model.Message, _ time.Duration) (model.Message, error) {
+			// The agent of an earlier test may still sync its watches.
+			if message.GetOperation() == metaserver.WatchAppSync || message.GetResource() == metaserver.WatchAppSync {
+				return mockSendSync(module, message, 0)
+			}
+			if atomic.AddInt32(&sent, 1)%2 == 1 {
+				return model.Message{}, errors.New("cloud is away")
+			}
+			if app, ok := message.GetContent().(*metaserver.Application); !ok || app.Reason != "" {
+				t.Errorf("Expected the retried watch to be sent without the old reason but got %+v", message.GetContent())
+			}
+			resp := model.NewMessage("").SetRoute(module, module)
+			resp.Content = &metaserver.Application{Status: metaserver.Approved}
+			return *resp, nil
+		})
+	defer sendSyncPatch.Reset()
+
+	const watches = 8
+	for round := 0; round < 200; round++ {
+		a := &Agent{}
+		atomic.StoreInt32(&sent, 0)
+		generate := func() *metaserver.Application {
+			app, err := a.Generate(createTestRequestContext(), metaserver.Watch, metav1.ListOptions{Watch: true}, nil)
+			if err != nil {
+				t.Fatalf("Unexpected error generating application: %v", err)
+			}
+			return app
+		}
+
+		failed := generate()
+		if err := a.Apply(failed); err == nil {
+			t.Fatal("Expected the first watch to fail")
+		}
+		failed.Close()
+
+		results := make(chan error, watches)
+		for i := 0; i < watches; i++ {
+			app := generate()
+			go func() { results <- a.Apply(app) }()
+		}
+		for i := 0; i < watches; i++ {
+			select {
+			case err := <-results:
+				if err != nil {
+					t.Fatalf("Unexpected error applying application: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("A watch hangs")
+			}
+		}
+		if n := atomic.LoadInt32(&sent); n != 2 {
+			t.Fatalf("Expected the retried watch to be sent once but it was sent %d times", n-1)
+		}
 	}
 }
 
