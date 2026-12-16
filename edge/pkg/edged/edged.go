@@ -166,6 +166,10 @@ func (e *edged) Start() {
 		return
 	case err := <-kubeletErrChan:
 		klog.Errorf("Failed to start edged, err: %v", err)
+		if !e.hasRuntimeService() {
+			// Only with ModuleRestart on: beehive starts a module again only after a panic.
+			panic(err)
+		}
 		return
 	case <-kubeletReadyChan:
 		klog.Info("Start sync pod")
@@ -174,7 +178,17 @@ func (e *edged) Start() {
 	e.syncPod(e.KubeletDeps.PodConfig)
 }
 
+// hasRuntimeService reports whether there is a CRI client: the kubelet creates it only
+// once the container runtime answers, so it is nil if the start failed before that.
+func (e *edged) hasRuntimeService() bool {
+	return e.KubeletDeps != nil && e.KubeletDeps.RemoteRuntimeService != nil
+}
+
 func (e *edged) cleanupContainers() {
+	if !e.hasRuntimeService() {
+		klog.Warning("cleanupContainers: the CRI client is not set up, skipping")
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Second)
 	defer cancel()
 	containers, err := e.KubeletDeps.RemoteRuntimeService.ListContainers(
