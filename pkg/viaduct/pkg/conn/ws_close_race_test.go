@@ -28,6 +28,7 @@ import (
 
 	"github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/pkg/viaduct/pkg/api"
+	"github.com/kubeedge/kubeedge/pkg/viaduct/pkg/comm"
 	"github.com/kubeedge/kubeedge/pkg/viaduct/pkg/lane"
 )
 
@@ -115,7 +116,8 @@ func TestEdgeResumesWithBacklogThenUnInit(t *testing.T) {
 	for i := 0; i < 300; i++ {
 		cloud, edge := wsPair(t)
 		l := lane.NewLane(api.ProtocolTypeWS, cloud)
-		for j := 0; j < 200; j++ {
+		// No more than the fifo holds: nobody reads it, and an overflow logs a warning.
+		for j := 0; j < comm.MessageFiFoSizeMax; j++ {
 			msg := model.NewMessage("").BuildRouter("cloud", "x", "res", "op").FillBody("payload")
 			if err := l.WriteMessage(msg); err != nil {
 				t.Fatalf("write: %v", err)
