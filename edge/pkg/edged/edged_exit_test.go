@@ -19,6 +19,7 @@ package edged
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,27 +29,51 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
+	critest "k8s.io/cri-api/pkg/apis/testing"
 	kubeletoptions "k8s.io/kubernetes/cmd/kubelet/app/options"
 	"k8s.io/kubernetes/pkg/kubelet"
 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
 
-	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
+	"github.com/kubeedge/beehive/pkg/core"
+	edgedconfig "github.com/kubeedge/kubeedge/edge/pkg/edged/config"
 	kefeatures "github.com/kubeedge/kubeedge/pkg/features"
 )
 
-// The child process gets the containerd socket path and the moduleRestart gate in these.
 const (
-	childSocketEnv  = "EDGED_TEST_CHILD_SOCKET"
-	childRestartEnv = "EDGED_TEST_CHILD_MODULE_RESTART"
+	childCaseEnv   = "EDGED_TEST_CHILD_CASE"
+	childSocketEnv = "EDGED_TEST_CHILD_SOCKET"
 )
 
-// preInitOnly is the part of the kubelet's start that fails when the container
-// runtime does not answer: it leaves RemoteRuntimeService nil.
-func preInitOnly(_ context.Context, s *kubeletoptions.KubeletServer, d *kubelet.Dependencies, _ featuregate.FeatureGate) error {
+// noRuntime is the part of the kubelet's start that fails when the container runtime
+// does not answer: it leaves RemoteRuntimeService nil.
+func noRuntime(s *kubeletoptions.KubeletServer, d *kubelet.Dependencies) error {
 	return kubelet.PreInitRuntimeService(&s.KubeletConfiguration, d)
 }
 
-func newEdgedWithoutRuntime(socket string) *edged {
+// lateError is a kubelet that fails after it created the CRI client.
+func lateError(_ *kubeletoptions.KubeletServer, d *kubelet.Dependencies) error {
+	d.RemoteRuntimeService = critest.NewFakeRuntimeService()
+	return errors.New("late kubelet error")
+}
+
+var startCases = []struct {
+	name          string
+	moduleRestart bool
+	kubelet       func(*kubeletoptions.KubeletServer, *kubelet.Dependencies) error
+	exitCode      int
+	want          []string
+}{
+	{"no runtime, moduleRestart off", false, noRuntime, 1,
+		[]string{"Start edged failed, err: ", "validate CRI v1 runtime API", "the CRI client is not set up"}},
+	{"no runtime, moduleRestart on", true, noRuntime, 0,
+		[]string{"failed to start edged, err: ", "validate CRI v1 runtime API", "the CRI client is not set up", "kubelet run 2"}},
+	{"late error, moduleRestart off", false, lateError, 1,
+		[]string{"Start edged failed, err: late kubelet error"}},
+	{"late error, moduleRestart on", true, lateError, 0,
+		[]string{"failed to start edged, err: late kubelet error", "kubelet run 2"}},
+}
+
+func newTestEdged(socket string) *edged {
 	s := &kubeletoptions.KubeletServer{}
 	s.KubeletConfiguration = kubeletconfig.KubeletConfiguration{
 		ContainerRuntimeEndpoint: "unix://" + socket,
@@ -58,53 +83,55 @@ func newEdgedWithoutRuntime(socket string) *edged {
 	return &edged{KubeletServer: s, KubeletDeps: &kubelet.Dependencies{}, context: context.Background()}
 }
 
-// TestChildStart is the child process of startInChild.
+// TestChildStart is the child process of TestStartFailure: beehive runs the real
+// Start, and the process ends with code 0 once edged was started a second time.
 func TestChildStart(t *testing.T) {
-	socket := os.Getenv(childSocketEnv)
-	if socket == "" {
+	name := os.Getenv(childCaseEnv)
+	if name == "" {
 		t.Skip("runs only as a child process")
 	}
-	if err := kefeatures.DefaultMutableFeatureGate.Set("moduleRestart=" + os.Getenv(childRestartEnv)); err != nil {
-		t.Fatal(err)
-	}
-	beehiveContext.InitContext([]string{"channel"})
-	DefaultRunLiteKubelet = preInitOnly
-	newEdgedWithoutRuntime(socket).Start()
-}
-
-// startInChild runs the real Start without a container runtime in a child process,
-// as Start ends the process, and returns the child's exit code and output.
-func startInChild(t *testing.T, moduleRestart string) (int, string) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestChildStart$")
-	cmd.Env = append(os.Environ(),
-		childSocketEnv+"="+filepath.Join(t.TempDir(), "containerd.sock"), childRestartEnv+"="+moduleRestart)
-	out, err := cmd.CombinedOutput()
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) {
-		t.Fatalf("the child did not fail: %v\n%s", err, out)
-	}
-	return exitErr.ExitCode(), string(out)
-}
-
-func TestStartWithoutContainerRuntime(t *testing.T) {
-	for _, tc := range []struct {
-		name, moduleRestart string
-		code                int
-		want                string
-	}{
-		// klog.Exitf exits with code 1; systemd starts edgecore again.
-		{"moduleRestart off", "false", 1, "Start edged failed, err: "},
-		// beehive starts a module again only after a panic, which exits with code 2 here.
-		{"moduleRestart on", "true", 2, "panic: "},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			code, out := startInChild(t, tc.moduleRestart)
-			if code != tc.code {
-				t.Errorf("exit code = %d, want %d", code, tc.code)
+	for _, tc := range startCases {
+		if tc.name != name {
+			continue
+		}
+		if err := kefeatures.DefaultMutableFeatureGate.Set(fmt.Sprintf("moduleRestart=%t", tc.moduleRestart)); err != nil {
+			t.Fatal(err)
+		}
+		runs := 0
+		DefaultRunLiteKubelet = func(_ context.Context, s *kubeletoptions.KubeletServer, d *kubelet.Dependencies, _ featuregate.FeatureGate) error {
+			runs++
+			fmt.Printf("kubelet run %d\n", runs)
+			if runs == 2 {
+				os.Exit(0)
 			}
-			for _, want := range []string{tc.want, "validate CRI v1 runtime API", "the CRI client is not set up"} {
+			return tc.kubelet(s, d)
+		}
+		edgedconfig.Config.Enable = true
+		core.Register(newTestEdged(os.Getenv(childSocketEnv)))
+		core.StartModules()
+		select {} // the parent's timeout ends a child whose edged stays down
+	}
+	t.Fatalf("no case %q", name)
+}
+
+// TestStartFailure runs each case in a child process, as a failed start ends the process.
+func TestStartFailure(t *testing.T) {
+	for _, tc := range startCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestChildStart$")
+			cmd.Env = append(os.Environ(), childCaseEnv+"="+tc.name,
+				childSocketEnv+"="+filepath.Join(t.TempDir(), "containerd.sock"))
+			b, err := cmd.CombinedOutput()
+			out := string(b)
+			if cmd.ProcessState == nil {
+				t.Fatal(err)
+			}
+			if code := cmd.ProcessState.ExitCode(); code != tc.exitCode {
+				t.Errorf("exit code = %d, want %d", code, tc.exitCode)
+			}
+			for _, want := range tc.want {
 				if !strings.Contains(out, want) {
 					t.Errorf("the output lacks %q", want)
 				}
@@ -119,16 +146,23 @@ func TestStartWithoutContainerRuntime(t *testing.T) {
 	}
 }
 
-// TestCleanupContainersWithoutRuntimeService calls the cleanup after a failed init.
-func TestCleanupContainersWithoutRuntimeService(t *testing.T) {
-	e := newEdgedWithoutRuntime(filepath.Join(t.TempDir(), "containerd.sock"))
-	if err := kubelet.PreInitRuntimeService(&e.KubeletServer.KubeletConfiguration, e.KubeletDeps); err == nil {
-		t.Fatal("PreInitRuntimeService succeeded without a container runtime")
-	}
-	if e.KubeletDeps.RemoteRuntimeService != nil {
-		t.Fatal("RemoteRuntimeService is set after a failed init")
-	}
-	e.cleanupContainers()
-
+func TestCleanupContainersWithoutRuntimeService(_ *testing.T) {
+	(&edged{KubeletDeps: &kubelet.Dependencies{}}).cleanupContainers()
 	(&edged{}).cleanupContainers()
+}
+
+// TestKubeletHealthCheckStops: a kubelet that never gets healthy must not keep the
+// check running after Start has returned.
+func TestKubeletHealthCheckStops(t *testing.T) {
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		kubeletHealthCheck(1, make(chan struct{}, 1), stop)
+		close(done)
+	}()
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the health check still runs")
+	}
 }
