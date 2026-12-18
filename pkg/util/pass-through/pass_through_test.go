@@ -100,10 +100,16 @@ func TestIsPassThroughPath(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "/openapi/v2::get is pass through path",
+			name: "/openapi/v2::get is not pass through path",
 			path: "/openapi/v2",
 			verb: "get",
-			want: true,
+			want: false,
+		},
+		{
+			name: "/openapi/v3::get is not pass through path",
+			path: "/openapi/v3",
+			verb: "get",
+			want: false,
 		},
 	}
 

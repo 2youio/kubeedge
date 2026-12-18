@@ -5,16 +5,14 @@ import (
 	"strings"
 )
 
-var commonDiscoveryPaths = []string{"/api", "/apis", "/version", "/healthz", "/livez", "/readyz", "/openapi/v2", "/openapi/v3"}
+// OpenAPI is left out: clients ask for it in protobuf, which MetaServer does not
+// serve, and the v3 documents live under paths that are not passed through.
+var commonDiscoveryPaths = []string{"/api", "/apis", "/version", "/healthz", "/livez", "/readyz"}
 
-// isDiscoveryPath determines whether the uri is a Kubernetes API discovery path.
-// Discovery paths are non-resource requests that allow anonymous access to get
-// API server capabilities and resource types.
-//
-// This is a helper function used by both IsPassThroughPath and IsDiscoveryPath
-// to ensure consistent path matching logic.
+// isDiscoveryPath determines whether the uri is a Kubernetes API discovery path:
+// a non-resource request for the API server's version, health, groups and resources.
 func isDiscoveryPath(path string) bool {
-	// Normalize path by removing trailing slash and cleaning multiple slashes
+	// Normalize path by removing one trailing slash
 	path = strings.TrimSuffix(path, "/")
 	if path == "" {
 		return false

@@ -20,9 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilwaitgroup "k8s.io/apimachinery/pkg/util/waitgroup"
 	"k8s.io/apiserver/pkg/authentication/authenticator"
-	"k8s.io/apiserver/pkg/authentication/request/anonymous"
 	"k8s.io/apiserver/pkg/authentication/request/bearertoken"
-	authnunion "k8s.io/apiserver/pkg/authentication/request/union"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	authzunion "k8s.io/apiserver/pkg/authorization/union"
 	genericapifilters "k8s.io/apiserver/pkg/endpoints/filters"
@@ -66,6 +64,8 @@ type metaServerAuth struct {
 	Authorizer    authorizer.Authorizer
 }
 
+// AlwaysAllowDiscoveryAuthorizer allows GET on the pass-through discovery paths
+// to every authenticated user, as system:discovery does on kube-apiserver.
 type AlwaysAllowDiscoveryAuthorizer struct{}
 
 func (a *AlwaysAllowDiscoveryAuthorizer) Authorize(ctx context.Context, attrs authorizer.Attributes) (authorizer.Decision, string, error) {
@@ -102,15 +102,16 @@ func buildAuth() *metaServerAuth {
 	tokenAuthenticator := auth.JWTTokenAuthenticator(nil,
 		metaserverconfig.Config.ServiceAccountIssuers, allPublicKeys, metaserverconfig.Config.APIAudiences,
 		auth.NewValidator(client.NewGetterFromClient(kubeclientbridge.NewSimpleClientset(client.New()))))
-	// A request without a token is anonymous, so that discovery paths answer it.
-	// QuietRefusals stays outermost: a refused token is still a 401, never anonymous.
-	newAuthenticator := auth.QuietRefusals(authnunion.NewFailOnError(
-		bearertoken.New(tokenAuthenticator), anonymous.NewAuthenticator(nil)))
+	return newMetaServerAuth(tokenAuthenticator, newAuthorizer)
+}
 
-	// Discovery paths are allowed first, then RBAC decides.
-	unionAuthorizer := authzunion.New(&AlwaysAllowDiscoveryAuthorizer{}, newAuthorizer)
-
-	return &metaServerAuth{newAuthenticator, unionAuthorizer}
+// newMetaServerAuth allows the discovery paths to every authenticated user, then
+// RBAC decides. A request without a valid token stays a 401: kube-apiserver
+// does not give discovery to anonymous users either.
+func newMetaServerAuth(token authenticator.Token, rbacAuthorizer authorizer.Authorizer) *metaServerAuth {
+	authn := auth.QuietRefusals(bearertoken.New(token))
+	authz := authzunion.New(&AlwaysAllowDiscoveryAuthorizer{}, rbacAuthorizer)
+	return &metaServerAuth{authn, authz}
 }
 
 func NewMetaServer() *MetaServer {
