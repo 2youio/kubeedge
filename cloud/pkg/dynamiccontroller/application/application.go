@@ -3,12 +3,14 @@ package application
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"runtime/debug"
 	"strings"
 	"sync"
 
 	authorizationv1 "k8s.io/api/authorization/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/fields"
@@ -127,7 +129,8 @@ func (c *Center) ProcessApplication(app *metaserver.Application) (resp interface
 		}
 		list, err := c.dynamicClient.Resource(gvr).Namespace(ns).List(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), *option)
 		if err != nil {
-			return nil, fmt.Errorf("get current list error: %v", err)
+			// Unwrapped, so that the edge gets its API status.
+			return nil, err
 		}
 		return list, nil
 	case metaserver.Watch:
@@ -140,7 +143,14 @@ func (c *Center) ProcessApplication(app *metaserver.Application) (resp interface
 		}
 
 		if err := c.HandlerCenter.AddListener(listener); err != nil {
-			return nil, fmt.Errorf("failed to add listener, %v", err)
+			if meta.IsNoMatchError(err) {
+				return nil, apierrors.NewNotFound(gvr.GroupResource(), "")
+			}
+			// Most likely the informer has not synced yet. The client then repeats the watch,
+			// where after another error it would list again.
+			unavailable := apierrors.NewServiceUnavailable(fmt.Sprintf("failed to add listener, %v", err))
+			unavailable.ErrStatus.Details = &metav1.StatusDetails{RetryAfterSeconds: int32(5 + rand.Intn(11))}
+			return nil, unavailable
 		}
 		return nil, nil
 	case metaserver.Get:
@@ -406,7 +416,7 @@ func (c *Center) checkNodePermission(app *metaserver.Application) error {
 		return fmt.Errorf("node %s permission check failed: %v", app.Nodename, err)
 	}
 	if !ret.Status.Allowed {
-		return fmt.Errorf("node %q is not allowed to access this resource", app.Nodename)
+		return apierrors.NewForbidden(gvr.GroupResource(), name, fmt.Errorf("node %q is not allowed to access this resource", app.Nodename))
 	}
 
 	return nil

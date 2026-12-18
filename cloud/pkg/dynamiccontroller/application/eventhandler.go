@@ -76,7 +76,7 @@ func (c *handlerCenter) ForResource(gvr schema.GroupVersionResource) (*CommonRes
 	// Getting the informer may wait for its cache to sync, so do not hold handlerLock meanwhile.
 	informerPair, err := genericinformers.GetInformersManager().GetInformerPair(gvr)
 	if err != nil {
-		return nil, fmt.Errorf("get informer for %s err: %v", gvr.String(), err)
+		return nil, fmt.Errorf("get informer for %s err: %w", gvr.String(), err)
 	}
 
 	c.handlerLock.Lock()

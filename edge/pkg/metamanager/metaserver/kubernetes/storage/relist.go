@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 
@@ -21,6 +22,8 @@ const (
 	servedTTL = 5 * time.Minute
 	// preparedTTL is how long a client has to list again after it was told to.
 	preparedTTL = time.Minute
+	// deletesMissed stands for deletesSeen if there may have been deletes that nobody counted.
+	deletesMissed = math.MaxUint64
 )
 
 // relists tells the watch that follows a list from a reopened one, which may have missed events:
@@ -151,30 +154,35 @@ func (l *relists) takePrepared(r listRequest, anyVersion bool) *preparedList {
 	return &preparedList{list: p.list.DeepCopy(), deletes: p.deletes}
 }
 
-// prepareRelist gets the list the client needs from the cloud, and reports whether it did.
-func (r *REST) prepareRelist(ctx context.Context, options *metainternalversion.ListOptions) bool {
+// prepareRelist gets the list the client needs from the cloud, no older than resourceVersion, or
+// the newest one if that is empty.
+func (r *REST) prepareRelist(ctx context.Context, options *metainternalversion.ListOptions, resourceVersion string) error {
 	request := listRequestOf(ctx, options, options.ResourceVersion)
 	deletes := request.deletesSeen()
 	list, err := r.listFromCloud(ctx, &metainternalversion.ListOptions{
 		LabelSelector:   options.LabelSelector,
 		FieldSelector:   options.FieldSelector,
-		ResourceVersion: options.ResourceVersion,
+		ResourceVersion: resourceVersion,
 	})
 	if err != nil {
-		return false
+		return err
 	}
 	r.relists.addPrepared(request, &preparedList{list: list, deletes: deletes})
-	return true
+	return nil
 }
 
 // expiredWatch tells the client to list again. It is an event, as from the apiserver, because
 // client-go's RetryWatcher retries for good when the request itself fails.
 func expiredWatch(resourceVersion string) watch.Interface {
 	status := errors.NewResourceExpired("events may have been missed since resourceVersion " + resourceVersion).Status()
-	// The serializer does not set it, and client-go cannot decode the event without it.
-	status.SetGroupVersionKind(metav1.Unversioned.WithKind("Status"))
 	ch := make(chan watch.Event, 1)
-	ch <- watch.Event{Type: watch.Error, Object: &status}
+	ch <- errorEvent(status)
 	close(ch)
 	return watch.NewProxyWatcher(ch)
+}
+
+func errorEvent(status metav1.Status) watch.Event {
+	// The serializer does not set it, and client-go cannot decode the event without it.
+	status.SetGroupVersionKind(metav1.Unversioned.WithKind("Status"))
+	return watch.Event{Type: watch.Error, Object: &status}
 }

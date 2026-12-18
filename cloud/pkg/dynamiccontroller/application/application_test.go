@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/authorization/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -805,6 +806,7 @@ func newWatchSyncMessage(nodeName string, apps map[string]metaserver.Application
 // are being added at the same time.
 type failingHandlerCenter struct {
 	mockHandlerCenter
+	err         error // what it returns, a general error if nil
 	delay       time.Duration
 	calls       atomic.Int32
 	inFlight    atomic.Int32
@@ -822,6 +824,9 @@ func (h *failingHandlerCenter) AddListener(listener *SelectorListener) error {
 		}
 	}
 	time.Sleep(h.delay)
+	if h.err != nil {
+		return h.err
+	}
 	return fmt.Errorf("failed waiting for %s Informer to sync", listener.gvr)
 }
 
@@ -834,4 +839,42 @@ type recordingMessageLayer struct {
 func (m *recordingMessageLayer) Response(msg model.Message) error {
 	m.responses = append(m.responses, msg)
 	return nil
+}
+
+// The edge tells an expired or a refused list from a failure by its API status.
+func TestListErrorKeepsStatus(t *testing.T) {
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	client.PrependReactor("list", "*", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewResourceExpired("too old")
+	})
+	app, err := metaserver.NewApplication("/core/v1/configmaps/default/null", metaserver.List, "node", "", metav1.ListOptions{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&Center{dynamicClient: client}).ProcessApplication(app); err == nil {
+		t.Error("no error")
+	} else if _, ok := err.(apierrors.APIStatus); !ok {
+		t.Errorf("%T %v carries no API status", err, err)
+	}
+}
+
+// Such a watch can never open, so the client must not repeat it like one whose informer is syncing.
+func TestWatchOfUnknownResource(t *testing.T) {
+	noMatch := &meta.NoResourceMatchError{PartialResource: schema.GroupVersionResource{Version: "v1", Resource: "nothings"}}
+	app, err := metaserver.NewApplication("/core/v1/nothings/null/null", metaserver.Watch, "node", "", metav1.ListOptions{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		err  error
+		want func(error) bool
+	}{
+		{fmt.Errorf("get informer: %w", noMatch), apierrors.IsNotFound},
+		{fmt.Errorf("not synced"), apierrors.IsServiceUnavailable},
+	} {
+		center := &Center{HandlerCenter: &failingHandlerCenter{err: tt.err}}
+		if _, err := center.ProcessApplication(app); !tt.want(err) {
+			t.Errorf("after %v: got %v", tt.err, err)
+		}
+	}
 }
