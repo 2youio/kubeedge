@@ -1,6 +1,7 @@
 package passthrough
 
 import (
+	pathpkg "path"
 	"slices"
 	"strings"
 )
@@ -15,6 +16,11 @@ func isDiscoveryPath(path string) bool {
 	// Normalize path by removing one trailing slash
 	path = strings.TrimSuffix(path, "/")
 	if path == "" {
+		return false
+	}
+	// Dot segments, repeated slashes or a relative path would let "/apis/../metrics"
+	// match here, and cloudcore cleans the path before it sends the request.
+	if !strings.HasPrefix(path, "/") || pathpkg.Clean(path) != path {
 		return false
 	}
 
