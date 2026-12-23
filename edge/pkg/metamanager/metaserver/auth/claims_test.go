@@ -5,12 +5,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agiledragon/gomonkey/v2"
 	"gopkg.in/square/go-jose.v2/jwt"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/authentication/authenticator"
+	"k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/serviceaccount"
+
+	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/client"
 )
 
 func init() {
@@ -186,6 +191,49 @@ func TestValidatePrivateClaims(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 		})
+	}
+}
+
+// The API server reports an hour for a default token but signs it for a year. A row that is
+// still cached must not make the token valid past its own exp.
+func TestDefaultTokenValidUntilItsOwnExp(t *testing.T) {
+	stubbed := now
+	t.Cleanup(func() { now = stubbed })
+	patches := gomonkey.ApplyFunc(client.CheckTokenExist, func(string) bool { return true })
+	defer patches.Reset()
+
+	sa := &v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "saname", Namespace: "ns", UID: "sauid"}}
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "podname", Namespace: "ns", UID: "poduid"}}
+	generator, err := serviceaccount.JWTTokenGenerator("issuer", getPrivateKey(rsaPrivateKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued := time.Now()
+	claims, private, err := serviceaccount.Claims(core.ServiceAccount{ObjectMeta: sa.ObjectMeta}, &core.Pod{ObjectMeta: pod.ObjectMeta}, nil, nil,
+		serviceaccount.ExpirationExtensionSeconds, serviceaccount.WarnOnlyBoundTokenExpirationSeconds, []string{"api"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := generator.GenerateToken(claims, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authn := JWTTokenAuthenticator(nil, []string{"issuer"}, nil, authenticator.Audiences{"api"}, NewValidator(fakeGetter{sa, nil, pod, nil}))
+
+	const lifetime = serviceaccount.ExpirationExtensionSeconds * time.Second
+	for _, tc := range []struct {
+		age       time.Duration
+		expectErr string
+	}{
+		{age: 25 * time.Hour},
+		{age: lifetime - time.Hour},
+		{age: lifetime + 2*time.Minute, expectErr: "service account token has expired"},
+	} {
+		now = func() time.Time { return issued.Add(tc.age) }
+		_, ok, err := authn.AuthenticateToken(context.Background(), token)
+		if errString(err) != tc.expectErr || ok != (tc.expectErr == "") {
+			t.Errorf("%v after issue: ok = %v, err = %v, want error %q", tc.age, ok, err, tc.expectErr)
+		}
 	}
 }
 
