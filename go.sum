@@ -545,8 +545,6 @@ github.com/kubeedge/kubernetes/staging/src/k8s.io/kubelet v1.31.12-kubeedge3 h1:
 github.com/kubeedge/kubernetes/staging/src/k8s.io/kubelet v1.31.12-kubeedge3/go.mod h1:PeBIZnl5Zg5qaT6JFfsDBaw0IlAL4F3mEVy9VovTW6k=
 github.com/kubeedge/kubernetes/staging/src/k8s.io/mount-utils v1.31.12-kubeedge3 h1:05Qq8KbDCefj0czD73sLMDT0itBjdPBB+g50hW17ZBQ=
 github.com/kubeedge/kubernetes/staging/src/k8s.io/mount-utils v1.31.12-kubeedge3/go.mod h1:p5r0u2M9KzooTgHDz4zRsUt02y4Yx7/5uPwgr0nSGqg=
-github.com/kubernetes-csi/csi-lib-utils v0.6.1 h1:+AZ58SRSRWh2vmMoWAAGcv7x6fIyBMpyCXAgIc9kT28=
-github.com/kubernetes-csi/csi-lib-utils v0.6.1/go.mod h1:GVmlUmxZ+SUjVLXicRFjqWUUvWez0g0Y78zNV9t7KfQ=
 github.com/lann/builder v0.0.0-20180802200727-47ae307949d0 h1:SOEGU9fKiNWd/HOJuq6+3iTQz8KNCLtVX6idSoTLdUw=
 github.com/lann/builder v0.0.0-20180802200727-47ae307949d0/go.mod h1:dXGbAdH5GtBTC4WfIxhKZfyBF/HBFgRZSWwZ9g/He9o=
 github.com/lann/ps v0.0.0-20150810152359-62de8c46ede0 h1:P6pPBnrTSX3DEVR4fDembhRWSsG5rVo6hYhAB/ADZrk=
