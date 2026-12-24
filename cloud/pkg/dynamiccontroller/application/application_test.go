@@ -104,7 +104,7 @@ func TestApplicationString(t *testing.T) {
 	app := &metaserver.Application{
 		ID:       "test-id",
 		Nodename: "test-node",
-		Key:      "apps/v1/deployments/default/nginx",
+		Key:      "/apps/v1/deployments/default/nginx",
 		Verb:     metaserver.Get,
 		Status:   metaserver.Approved,
 	}
@@ -128,7 +128,7 @@ func TestApplicationToListener(t *testing.T) {
 			app: &metaserver.Application{
 				ID:       "test-id",
 				Nodename: "test-node",
-				Key:      "apps/v1/deployments/default/nginx",
+				Key:      "/apps/v1/deployments/default/nginx",
 				Verb:     metaserver.Watch,
 				Option:   []byte(`invalid json`),
 			},
@@ -336,7 +336,7 @@ func TestResponse(t *testing.T) {
 	app := &metaserver.Application{
 		ID:       "test-id",
 		Nodename: "test-node",
-		Key:      "apps/v1/deployments/default/nginx",
+		Key:      "/apps/v1/deployments/default/nginx",
 		Verb:     metaserver.Get,
 	}
 
@@ -376,7 +376,7 @@ func TestResponseErrorHandling(t *testing.T) {
 	app := &metaserver.Application{
 		ID:       "test-id",
 		Nodename: "test-node",
-		Key:      "apps/v1/deployments/default/nginx",
+		Key:      "/apps/v1/deployments/default/nginx",
 		Verb:     metaserver.Get,
 	}
 
@@ -477,7 +477,7 @@ func TestProcess(t *testing.T) {
 		app := &metaserver.Application{
 			ID:       "test-id",
 			Nodename: "node1",
-			Key:      "apps/v1/deployments/default/nginx",
+			Key:      "/apps/v1/deployments/default/nginx",
 			Verb:     metaserver.Get,
 			Option:   []byte(`{}`),
 		}
@@ -545,7 +545,7 @@ func TestProcessApplication(t *testing.T) {
 		app := &metaserver.Application{
 			ID:       "watch-id",
 			Nodename: "node1",
-			Key:      "apps/v1/deployments/default",
+			Key:      "/apps/v1/deployments/default",
 			Verb:     metaserver.Watch,
 			Option:   []byte(`{"labelSelector":"app=nginx"}`),
 		}
@@ -568,7 +568,7 @@ func TestProcessApplication(t *testing.T) {
 
 		app := &metaserver.Application{
 			Nodename: "node1",
-			Key:      "apps/v1/deployments/default/nginx",
+			Key:      "/apps/v1/deployments/default/nginx",
 			Verb:     metaserver.UpdateStatus,
 			Option:   []byte(`{}`),
 			ReqBody:  deploymentBytes,
@@ -598,7 +598,7 @@ func TestProcessApplication(t *testing.T) {
 
 		app := &metaserver.Application{
 			Nodename: "node1",
-			Key:      "apps/v1/deployments/default/nginx",
+			Key:      "/apps/v1/deployments/default/nginx",
 			Verb:     metaserver.Patch,
 			Option:   patchInfoBytes,
 		}
@@ -612,7 +612,7 @@ func TestProcessApplication(t *testing.T) {
 	t.Run("Invalid verb", func(t *testing.T) {
 		app := &metaserver.Application{
 			Nodename: "node1",
-			Key:      "apps/v1/deployments/default/nginx",
+			Key:      "/apps/v1/deployments/default/nginx",
 			Verb:     "INVALID",
 			Option:   []byte(`{}`),
 		}
@@ -632,7 +632,7 @@ func TestProcessWatchApp(t *testing.T) {
 		app := &metaserver.Application{
 			ID:       "watch-id",
 			Nodename: "node1",
-			Key:      "apps/v1/deployments/default",
+			Key:      "/apps/v1/deployments/default",
 			Verb:     metaserver.Watch,
 			Option:   []byte(`{"labelSelector":"app=nginx"}`),
 		}
@@ -646,7 +646,7 @@ func TestProcessWatchApp(t *testing.T) {
 		app := &metaserver.Application{
 			ID:       "watch-id",
 			Nodename: "node1",
-			Key:      "apps/v1/deployments/default",
+			Key:      "/apps/v1/deployments/default",
 			Verb:     metaserver.Watch,
 			Option:   []byte(`invalid json`),
 		}

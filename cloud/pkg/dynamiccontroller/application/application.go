@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"sync"
 
@@ -98,9 +99,25 @@ func (c *Center) Process(msg model.Message) {
 // Specially if app.verb == watch, it transforms app to a listener and register it to HandlerCenter, rather
 // than request to apiserver directly. Listener will then continuously listen kube-api change events and
 // push them to edge node.
-func (c *Center) ProcessApplication(app *metaserver.Application) (interface{}, error) {
+func (c *Center) ProcessApplication(app *metaserver.Application) (resp interface{}, err error) {
+	// The client panics when the reply to a request for one object is a list, which a subresource
+	// may return. One request of an edge node must not stop cloudcore.
+	defer func() {
+		if r := recover(); r != nil {
+			klog.Errorf("panic while processing %s: %v\n%s", app, r, debug.Stack())
+			resp, err = nil, apierrors.NewInternalError(fmt.Errorf("panic while processing the request: %v", r))
+		}
+	}()
 	app.Status = metaserver.InProcessing
+	if err := checkRequest(app); err != nil {
+		return nil, err
+	}
 	gvr, ns, name := metaserver.ParseKey(app.Key)
+	// Without its subresource a request would read or delete the object itself.
+	var subresources []string
+	if app.Subresource != "" {
+		subresources = []string{app.Subresource}
+	}
 
 	switch app.Verb {
 	case metaserver.List:
@@ -131,7 +148,7 @@ func (c *Center) ProcessApplication(app *metaserver.Application) (interface{}, e
 		if err := app.OptionTo(option); err != nil {
 			return nil, err
 		}
-		retObj, err := c.dynamicClient.Resource(gvr).Namespace(ns).Get(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), name, *option)
+		retObj, err := c.dynamicClient.Resource(gvr).Namespace(ns).Get(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), name, *option, subresources...)
 		if err != nil {
 			return nil, err
 		}
@@ -145,13 +162,7 @@ func (c *Center) ProcessApplication(app *metaserver.Application) (interface{}, e
 		if err := app.ReqBodyTo(obj); err != nil {
 			return nil, err
 		}
-		var retObj interface{}
-		var err error
-		if app.Subresource == "" {
-			retObj, err = c.dynamicClient.Resource(gvr).Namespace(ns).Create(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), obj, *option)
-		} else {
-			retObj, err = c.dynamicClient.Resource(gvr).Namespace(ns).Create(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), obj, *option, app.Subresource)
-		}
+		retObj, err := c.dynamicClient.Resource(gvr).Namespace(ns).Create(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), obj, *option, subresources...)
 		if err != nil {
 			return nil, err
 		}
@@ -161,7 +172,7 @@ func (c *Center) ProcessApplication(app *metaserver.Application) (interface{}, e
 		if err := app.OptionTo(&option); err != nil {
 			return nil, err
 		}
-		if err := c.dynamicClient.Resource(gvr).Namespace(ns).Delete(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), name, *option); err != nil {
+		if err := c.dynamicClient.Resource(gvr).Namespace(ns).Delete(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), name, *option, subresources...); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -174,13 +185,7 @@ func (c *Center) ProcessApplication(app *metaserver.Application) (interface{}, e
 		if err := app.ReqBodyTo(obj); err != nil {
 			return nil, err
 		}
-		var retObj interface{}
-		var err error
-		if app.Subresource == "" {
-			retObj, err = c.dynamicClient.Resource(gvr).Namespace(ns).Update(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), obj, *option)
-		} else {
-			retObj, err = c.dynamicClient.Resource(gvr).Namespace(ns).Update(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), obj, *option, app.Subresource)
-		}
+		retObj, err := c.dynamicClient.Resource(gvr).Namespace(ns).Update(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), obj, *option, subresources...)
 		if err != nil {
 			return nil, err
 		}
@@ -355,6 +360,9 @@ func (c *Center) getWatchDiff(allWatchAppInEdge map[string]metaserver.Applicatio
 }
 
 func (c *Center) processWatchApp(watchApp *metaserver.Application) error {
+	if err := checkRequest(watchApp); err != nil {
+		return err
+	}
 	if err := c.checkNodePermission(watchApp); err != nil {
 		return err
 	}

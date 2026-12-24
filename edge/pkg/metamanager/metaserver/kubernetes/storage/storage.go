@@ -123,6 +123,10 @@ func (r *REST) Get(ctx context.Context, _ string, options *metav1.GetOptions) (r
 		if err != nil {
 			return nil, err
 		}
+		if info.Subresource != "" {
+			klog.Infof("[metaserver/reststorage] successfully process get req (%v) through cloud", info.Path)
+			return obj, nil
+		}
 		// save to local, ignore error
 		if err := imitator.DefaultV2Client.InsertOrUpdateObj(context.TODO(), obj); err != nil {
 			klog.V(3).Infof("failed to save obj to metav2, err: %v", err)
@@ -130,6 +134,18 @@ func (r *REST) Get(ctx context.Context, _ string, options *metav1.GetOptions) (r
 		klog.Infof("[metaserver/reststorage] successfully process get req (%v) through cloud", info.Path)
 		return obj, nil
 	}()
+
+	// The node stores the objects without their subresources. The pod's right was checked for the
+	// subresource, so the stored object must neither be returned nor removed.
+	if info.Subresource != "" {
+		if err == nil {
+			return obj, nil
+		}
+		if _, ok := err.(errors.APIStatus); ok {
+			return nil, err
+		}
+		return nil, errors.NewServiceUnavailable(fmt.Sprintf("no answer from the cloud: %v", err))
+	}
 
 	// The cloud says the object is gone: the row must not serve it any longer (KEDEV-1007).
 	// A GET with a resourceVersion may be answered from a lagging watch cache, so it keeps the row.
@@ -370,9 +386,13 @@ func (r *REST) Delete(ctx context.Context, _ string, _ rest.ValidateObjectFunc, 
 	return nil, true, nil
 }
 
-// storedValue returns the meta_v2 row under the request's key undecoded, or "" if there is none.
+// storedValue returns the meta_v2 row under the request's key undecoded, or "" if there is none or
+// the request is for a subresource, which has no row: the key is that of the object itself.
 // Decoding, which merges a pod's podpatch, waits until the row is to be removed.
 func storedValue(ctx context.Context) string {
+	if info, ok := apirequest.RequestInfoFrom(ctx); ok && info.Subresource != "" {
+		return ""
+	}
 	key, err := metaserver.KeyFuncReq(ctx, "")
 	if err != nil {
 		return ""

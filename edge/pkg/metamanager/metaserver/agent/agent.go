@@ -115,6 +115,10 @@ func (a *Agent) Apply(app *metaserver.Application) error {
 	case metaserver.Approved:
 		return nil
 	case metaserver.Rejected:
+		// cloudcore sets only the reason when its error is not an API status.
+		if app.Error.ErrStatus.Status == "" {
+			return errors.New(app.Reason)
+		}
 		return &app.Error
 	default:
 		return errors.New(app.Reason)

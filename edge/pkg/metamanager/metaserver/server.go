@@ -213,6 +213,14 @@ func (ls *MetaServer) BuildBasicHandler() http.Handler {
 					ls.Factory.Get().ServeHTTP(w, req)
 				}
 			case reqInfo.Verb == "list", reqInfo.Verb == "watch":
+				if reqInfo.Subresource != "" {
+					// The path has no name, as in "deployments//scale". The pod's right was checked for
+					// the subresource, but the list would hold the objects themselves.
+					resource := schema.GroupResource{Group: reqInfo.APIGroup, Resource: reqInfo.Resource + "/" + reqInfo.Subresource}
+					err := apierrors.NewMethodNotSupported(resource, reqInfo.Verb)
+					responsewriters.ErrorNegotiated(err, ls.NegotiatedSerializer, schema.GroupVersion{}, w, req)
+					return
+				}
 				ls.Factory.List().ServeHTTP(w, req)
 			case reqInfo.Verb == "create":
 				if reqInfo.Name == "restart" {
