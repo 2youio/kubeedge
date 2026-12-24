@@ -140,6 +140,10 @@ func TestProcessApplicationSubresource(t *testing.T) {
 		{metaserver.Watch, "scale", nil},
 		// A program in a pod writes the reply.
 		{metaserver.Get, "proxy", nil},
+		{metaserver.Create, "proxy", nil},
+		{metaserver.Update, "proxy", nil},
+		{metaserver.Patch, "proxy", nil},
+		{metaserver.Delete, "proxy", nil},
 		{metaserver.Get, "log", nil},
 	}
 	for _, tt := range tests {

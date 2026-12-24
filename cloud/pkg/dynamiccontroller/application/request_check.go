@@ -77,9 +77,13 @@ func checkRequest(app *metaserver.Application) error {
 		case app.Verb == metaserver.List, app.Verb == metaserver.Watch:
 			// The subresource would be dropped, and the objects themselves returned.
 			return apierrors.NewMethodNotSupported(withSubresource, string(app.Verb))
-		case app.Verb == metaserver.Get && (subresource == "proxy" || subresource == "log"):
-			// A program in a pod writes the reply, and an older edge node stores the reply to a get
-			// as the object that it claims to be. MetaServer reads logs on the node since v1.20.
+		case subresource == "proxy":
+			// A program in a pod writes the reply. If it never ends, cloudcore waits for it and
+			// carries out no request of any edge node meanwhile.
+			return apierrors.NewMethodNotSupported(withSubresource, string(app.Verb))
+		case app.Verb == metaserver.Get && subresource == "log":
+			// Here too, and an older edge node stores the reply to a get as the object that it claims
+			// to be. MetaServer reads logs on the node since v1.20.
 			return apierrors.NewMethodNotSupported(withSubresource, string(app.Verb))
 		}
 	}
