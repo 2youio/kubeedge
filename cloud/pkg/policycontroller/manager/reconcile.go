@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -182,7 +183,12 @@ func (c *Controller) mapObjectFunc(_ context.Context, object client.Object) []co
 	accList := &policyv1alpha1.ServiceAccountAccessList{}
 	if err := c.Reader.List(context.Background(), accList, &client.ListOptions{Namespace: object.GetNamespace()}); err != nil {
 		klog.Errorf("failed to list serviceaccountaccess, %v", err)
-		return nil
+		// It has the name of its serviceaccount. If it does not exist, the reconcile does nothing.
+		name := object.GetName()
+		if pod, ok := object.(*corev1.Pod); ok {
+			name = pod.Spec.ServiceAccountName
+		}
+		return []controllerruntime.Request{{NamespacedName: client.ObjectKey{Namespace: object.GetNamespace(), Name: name}}}
 	}
 	switch obj := object.(type) {
 	case *corev1.Pod:
@@ -199,6 +205,16 @@ func (c *Controller) mapObjectFunc(_ context.Context, object client.Object) []co
 		}
 		// already deleted serviceaccountaccess
 		if obj.GetDeletionTimestamp() != nil {
+			return []controllerruntime.Request{}
+		}
+		// The filter also lets a pod through when it could not read the node. Without this check
+		// a pod on a cloud node would leave a serviceaccountaccess that nothing removes.
+		isEdge, err := isEdgeNode(context.Background(), c.Reader, obj.Spec.NodeName)
+		if err != nil {
+			klog.Errorf("%v", err)
+			return nil
+		}
+		if !isEdge {
 			return []controllerruntime.Request{}
 		}
 		// create serviceaccountaccess if not exist when pod event triggered
@@ -226,10 +242,17 @@ func (c *Controller) filterObject(ctx context.Context, object client.Object) boo
 	switch obj := object.(type) {
 	case *corev1.Pod:
 		node := obj.Spec.NodeName
-		if obj.Spec.ServiceAccountName == "" || node == "" || !isEdgeNode(ctx, c.Reader, node) {
+		if obj.Spec.ServiceAccountName == "" || node == "" {
 			return false
 		}
-		return true
+		isEdge, err := isEdgeNode(ctx, c.Reader, node)
+		if err != nil {
+			// Let the event through: the reconcile of an existing serviceaccountaccess reads the
+			// node again and is retried.
+			klog.Errorf("%v", err)
+			return true
+		}
+		return isEdge
 	case *corev1.ServiceAccount:
 		accList := &policyv1alpha1.ServiceAccountAccessList{}
 		if err := c.Reader.List(ctx, accList, &client.ListOptions{Namespace: object.GetNamespace()}); err != nil {
@@ -296,18 +319,20 @@ func (c *Controller) podUpdateFilter(ctx context.Context, e event.UpdateEvent) b
 	return c.filterObject(ctx, e.ObjectNew)
 }
 
-func isEdgeNode(ctx context.Context, reader client.Reader, name string) bool {
+// isEdgeNode reports whether the node exists and is an edge node. A failed read is an error,
+// not a "no": the caller would remove the ServiceAccountAccess from a working node.
+func isEdgeNode(ctx context.Context, reader client.Reader, name string) (bool, error) {
 	node := &corev1.Node{}
 	if err := reader.Get(ctx, types.NamespacedName{Name: name}, node); err != nil {
-		if !apierrors.IsNotFound(err) {
-			klog.Errorf("failed to get node %s: %v", name, err)
+		if apierrors.IsNotFound(err) {
+			return false, nil
 		}
-		return false
+		return false, fmt.Errorf("failed to get node %s: %w", name, err)
 	}
 	// EdgeNodeRoleValue is "", so check key presence, not value equality —
 	// a missing key also returns "" from map lookup.
 	_, ok := node.Labels[commonconstants.EdgeNodeRoleKey]
-	return ok
+	return ok, nil
 }
 
 func getNodeListOfServiceAccountAccess(ctx context.Context, reader client.Reader, acc *policyv1alpha1.ServiceAccountAccess) ([]string, error) {
@@ -327,7 +352,11 @@ func getNodeListOfServiceAccountAccess(ctx context.Context, reader client.Reader
 		if nodeMap[pod.Spec.NodeName] {
 			continue
 		}
-		if !isEdgeNode(ctx, reader, pod.Spec.NodeName) {
+		isEdge, err := isEdgeNode(ctx, reader, pod.Spec.NodeName)
+		if err != nil {
+			return nil, err
+		}
+		if !isEdge {
 			continue
 		}
 		nodeMap[pod.Spec.NodeName] = true
@@ -421,7 +450,10 @@ func (c *Controller) syncRules(ctx context.Context, acc *policyv1alpha1.ServiceA
 	}
 	userInfo := serviceaccount.UserInfo(newSA.Namespace, newSA.Name, string(newSA.UID))
 	var currentAcc = &policyv1alpha1.ServiceAccountAccess{}
-	c.VisitRulesFor(ctx, userInfo, acc.Namespace, currentAcc)
+	if err := c.VisitRulesFor(ctx, userInfo, acc.Namespace, currentAcc); err != nil {
+		klog.Errorf("failed to get rules of serviceaccountaccess %s/%s, %v", acc.Namespace, acc.Name, err)
+		return controllerruntime.Result{Requeue: true}, err
+	}
 	nodes, err := getNodeListOfServiceAccountAccess(ctx, c.Reader, acc)
 	if err != nil {
 		klog.Errorf("failed to get node list of serviceaccountaccess %s/%s, %v", acc.Namespace, acc.Name, err)
@@ -611,15 +643,25 @@ func (c *Controller) GetRoleReferenceRules(ctx context.Context, roleRef rbacv1.R
 		return clusterRole.Rules, nil
 
 	default:
-		return nil, fmt.Errorf("unsupported role reference kind: %q", roleRef.Kind)
+		return nil, fmt.Errorf("%w: %q", errUnsupportedRoleRef, roleRef.Kind)
 	}
 }
 
-func (c *Controller) VisitRulesFor(ctx context.Context, user user.Info, namespace string, acc *policyv1alpha1.ServiceAccountAccess) {
+// errUnsupportedRoleRef is returned for a roleRef that names neither a Role nor a ClusterRole.
+var errUnsupportedRoleRef = errors.New("unsupported role reference kind")
+
+// skippableRoleRef reports whether err means that the binding itself is broken, so it grants
+// nothing. Any other error says nothing about the binding.
+func skippableRoleRef(err error) bool {
+	return apierrors.IsNotFound(err) || errors.Is(err, errUnsupportedRoleRef)
+}
+
+// VisitRulesFor adds to acc the bindings that apply to user, with their rules. After an error
+// acc is incomplete and must not be stored or sent: the edge would refuse what the cloud allows.
+func (c *Controller) VisitRulesFor(ctx context.Context, user user.Info, namespace string, acc *policyv1alpha1.ServiceAccountAccess) error {
 	crbl := &rbacv1.ClusterRoleBindingList{}
 	if err := c.Reader.List(ctx, crbl); err != nil {
-		klog.Errorf("failed to list clusterrolebindings, %v", err)
-		return
+		return fmt.Errorf("failed to list clusterrolebindings: %w", err)
 	}
 	for _, crb := range crbl.Items {
 		_, applies := appliesTo(user, crb.Subjects, "")
@@ -628,6 +670,9 @@ func (c *Controller) VisitRulesFor(ctx context.Context, user user.Info, namespac
 		}
 		rules, err := c.GetRoleReferenceRules(ctx, crb.RoleRef, "")
 		if err != nil {
+			if !skippableRoleRef(err) {
+				return fmt.Errorf("failed to get rules for clusterrolebinding %s: %w", crb.Name, err)
+			}
 			klog.Errorf("failed to get rules for clusterrolebinding %s, %v", crb.Name, err)
 			continue
 		}
@@ -641,8 +686,7 @@ func (c *Controller) VisitRulesFor(ctx context.Context, user user.Info, namespac
 	if len(namespace) > 0 {
 		var roleBindingList = &rbacv1.RoleBindingList{}
 		if err := c.Reader.List(ctx, roleBindingList, &client.ListOptions{Namespace: namespace}); err != nil {
-			klog.Errorf("failed to list rolebindings, %v", err)
-			return
+			return fmt.Errorf("failed to list rolebindings: %w", err)
 		}
 		for _, roleBinding := range roleBindingList.Items {
 			_, applies := appliesTo(user, roleBinding.Subjects, namespace)
@@ -651,6 +695,9 @@ func (c *Controller) VisitRulesFor(ctx context.Context, user user.Info, namespac
 			}
 			rules, err := c.GetRoleReferenceRules(ctx, roleBinding.RoleRef, namespace)
 			if err != nil {
+				if !skippableRoleRef(err) {
+					return fmt.Errorf("failed to get rules for rolebinding %s: %w", roleBinding.Name, err)
+				}
 				klog.Errorf("failed to get rules for rolebinding %s, %v", roleBinding.Name, err)
 				continue
 			}
@@ -661,4 +708,5 @@ func (c *Controller) VisitRulesFor(ctx context.Context, user user.Info, namespac
 			acc.Spec.AccessRoleBinding = append(acc.Spec.AccessRoleBinding, accessRoleBinding)
 		}
 	}
+	return nil
 }
