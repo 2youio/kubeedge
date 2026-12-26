@@ -695,6 +695,29 @@ func TestProcessDelete_SuccessDeletePodToEdged(t *testing.T) {
 	})
 }
 
+// TestProcessPatchWithoutStatus: a pod patch without a status goes to the cloud, but not over the
+// stored status patch: the mock fails the test on any use of the database.
+func TestProcessPatchWithoutStatus(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+	dbm.DBAccess = beego.NewMockOrmer(mockCtrl)
+	meta := newMetaManager(true)
+	beehiveContext.AddModule(&common.ModuleInfo{ModuleName: ModuleNameEdgeHub, ModuleType: common.MsgCtxTypeChannel})
+	beehiveContext.AddModuleGroup(ModuleNameEdgeHub, modules.HubGroup)
+	connect.SetConnected(true)
+
+	msg := model.NewMessage("").BuildRouter(ModuleNameEdged, GroupResource, "test/"+model.ResourceTypePodPatch+"/a", model.PatchOperation).
+		FillBody(`{"metadata":{"uid":"uid-a"}}`)
+	meta.processPatch(*msg)
+	got, err := beehiveContext.Receive(ModuleNameEdgeHub)
+	assert.NoError(t, err)
+	assert.Equal(t, msg.GetID(), got.GetID())
+
+	for patch, want := range map[string]bool{`{}`: false, `{"metadata":{"uid":"a"}}`: false, `{"status":{}}`: true, `no JSON`: true} {
+		assert.Equal(t, want, hasStatus(msg.FillBody(patch)), patch)
+	}
+}
+
 // TestProcessQuery is function to test processQuery
 func TestProcessQuery(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
