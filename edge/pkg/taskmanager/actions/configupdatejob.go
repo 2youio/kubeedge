@@ -19,7 +19,9 @@ package actions
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -68,7 +70,42 @@ func (h *configUpdateJobActionHandler) checkItems(
 	specser SpecSerializer,
 ) ActionResponse {
 	resp := new(configUpdateJobActionResponse)
+	spec, ok := specser.GetSpec().(*operationsv1alpha2.ConfigUpdateJobSpec)
+	if !ok {
+		resp.err = fmt.Errorf("failed to conv spec to ConfigUpdateJobSpec, actual type %T", specser.GetSpec())
+		return resp
+	}
+	if len(spec.UpdateFields) == 0 {
+		resp.err = errors.New("no fields to update")
+		return resp
+	}
+	for key, value := range spec.UpdateFields {
+		if hasBareComma(value) {
+			resp.err = fmt.Errorf("the value of %s has a comma outside double quotes and braces", key)
+			return resp
+		}
+	}
 	return resp
+}
+
+// hasBareComma returns whether keadm --set would split the value at a comma. It would
+// drop the rest, or take it for a field name and print it in its error.
+func hasBareComma(value string) bool {
+	var inQuotes, inBraces bool
+	for _, char := range value {
+		switch {
+		case char == '"':
+			inQuotes = !inQuotes
+		case inQuotes:
+		case char == '{':
+			inBraces = true
+		case char == '}':
+			inBraces = false
+		case char == ',' && !inBraces:
+			return true
+		}
+	}
+	return false
 }
 
 func (h *configUpdateJobActionHandler) backup(
@@ -103,10 +140,10 @@ func (h *configUpdateJobActionHandler) updateConfig(
 		setFields = setFields + fmt.Sprintf("%s=%s,", updateKey, updateVal)
 	}
 	setFields = strings.TrimSuffix(setFields, ",")
-	cmdStr := execs.NewCommand(fmt.Sprintf("keadm config-update --set %s", setFields))
-	err := cmdStr.Exec()
+	// No shell: it would run what a value holds, and quote it in its error.
+	out, err := exec.Command("keadm", "config-update", "--set", setFields).CombinedOutput()
 	if err != nil {
-		resp.err = err
+		resp.err = fmt.Errorf("update config failed, err: %w, output: %s", err, out)
 		return resp
 	}
 	return resp
