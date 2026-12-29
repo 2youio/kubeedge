@@ -121,6 +121,9 @@ func handleNodeFromMetaDB(content []byte) (*api.Node, error) {
 		return nil, fmt.Errorf("node length from meta db is %d", len(lists))
 	}
 
+	if err := objectErrorFrom([]byte(lists[0])); err != nil {
+		return nil, err
+	}
 	var node api.Node
 	err = json.Unmarshal([]byte(lists[0]), &node)
 	if err != nil {
@@ -130,6 +133,9 @@ func handleNodeFromMetaDB(content []byte) (*api.Node, error) {
 }
 
 func handleNodeFromMetaManager(content []byte) (*api.Node, error) {
+	if err := objectErrorFrom(content); err != nil {
+		return nil, err
+	}
 	var node api.Node
 	err := json.Unmarshal(content, &node)
 	if err != nil {

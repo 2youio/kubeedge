@@ -2,7 +2,6 @@ package client
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -80,13 +79,11 @@ func (c *pods) Delete(name string, options metav1.DeleteOptions) error {
 		return err
 	}
 
-	content, ok := msg.Content.(string)
-	if ok && content == constants.MessageSuccessfulContent {
+	content, _ := msg.GetContentData()
+	if string(content) == constants.MessageSuccessfulContent {
 		return nil
 	}
-
-	err, ok = msg.Content.(error)
-	if ok {
+	if err := statusErrorFrom(content); err != nil {
 		return err
 	}
 
@@ -120,10 +117,6 @@ func (c *pods) Patch(name string, patchBytes []byte) (*corev1.Pod, error) {
 	content, err := resp.GetContentData()
 	if err != nil {
 		return nil, fmt.Errorf("parse message to pod failed, err: %v", err)
-	}
-
-	if resp.Router.Operation == model.ResponseErrorOperation {
-		return nil, errors.New(string(content))
 	}
 
 	return handlePodResp(resource, content)

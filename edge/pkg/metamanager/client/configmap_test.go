@@ -17,6 +17,7 @@ limitations under the License.
 package client
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -24,12 +25,15 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	api "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/edge/mocks/beego"
+	connect "github.com/kubeedge/kubeedge/edge/pkg/common/cloudconnection"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/dbm"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
+	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao"
 )
 
 const (
@@ -229,4 +233,62 @@ func TestHandleConfigMapFromMetaManager(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConfigMapsGet_NotFound(t *testing.T) {
+	notFound, err := json.Marshal(apierrors.NewNotFound(api.Resource("configmap"), "test-cm"))
+	assert.NoError(t, err)
+	forbidden, err := json.Marshal(apierrors.NewForbidden(api.Resource("configmap"), "test-cm", fmt.Errorf("denied")))
+	assert.NoError(t, err)
+	found, err := json.Marshal(&api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "test-cm"}})
+	assert.NoError(t, err)
+
+	reply := &model.Message{Content: found}
+	var replyErr error
+	useRealDB(t)
+	key := "default/configmap/test-cm"
+	storeMeta(t, key, model.ResourceTypeConfigmap, json.RawMessage(notFound))
+	t.Cleanup(func() { _ = dao.DeleteMetaByKey(key) })
+	mockSend := &mockSendInterface{
+		sendSyncFunc: func(*model.Message) (*model.Message, error) {
+			return reply, replyErr
+		},
+	}
+	configMaps := newConfigMaps("default", mockSend)
+	defer connect.SetConnected(connect.IsConnected())
+
+	connect.SetConnected(false)
+	result, err := configMaps.Get("test-cm")
+	assert.Nil(t, result)
+	assert.True(t, apierrors.IsNotFound(err))
+
+	connect.SetConnected(true)
+	reply = &model.Message{Content: forbidden}
+	result, err = configMaps.Get("test-cm")
+	assert.Nil(t, result)
+	assert.True(t, apierrors.IsForbidden(err))
+
+	replyErr = fmt.Errorf("timeout")
+	result, err = configMaps.Get("test-cm")
+	assert.Nil(t, result)
+	assert.True(t, apierrors.IsNotFound(err))
+
+	reply, replyErr = &model.Message{Content: found}, nil
+	result, err = configMaps.Get("test-cm")
+	if assert.NoError(t, err) {
+		assert.Equal(t, "test-cm", result.Name)
+	}
+
+	reply = model.NewMessage("").BuildRouter(modules.MetaManagerModuleName, "", "", model.ResponseOperation).FillBody([]string{string(found)})
+	result, err = configMaps.Get("test-cm")
+	if assert.NoError(t, err) {
+		assert.Equal(t, "test-cm", result.Name)
+	}
+
+	assert.NoError(t, dao.DeleteMetaByKey(key))
+	connect.SetConnected(false)
+	reply = model.NewMessage("").BuildRouter(modules.MetaManagerModuleName, "", "", model.ResponseOperation).FillBody([]string(nil))
+	result, err = configMaps.Get("test-cm")
+	assert.Nil(t, result)
+	assert.True(t, apierrors.IsNotFound(err))
 }

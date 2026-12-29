@@ -2,11 +2,14 @@ package client
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	api "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/kubeedge/beehive/pkg/core/model"
+	connect "github.com/kubeedge/kubeedge/edge/pkg/common/cloudconnection"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/message"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao"
@@ -58,13 +61,21 @@ func (c *configMaps) Get(name string) (*api.ConfigMap, error) {
 		if err != nil {
 			return nil, fmt.Errorf("get configmap from metaManager failed, err: %v", err)
 		}
-		errContent, ok := msg.GetContent().(error)
-		if ok {
-			return nil, errContent
-		}
 		content, err := msg.GetContentData()
 		if err != nil {
 			return nil, fmt.Errorf("parse message to configmap failed, err: %v", err)
+		}
+		// Offline, metamanager replies with the edge DB rows.
+		if msg.GetOperation() == model.ResponseOperation && msg.GetSource() == modules.MetaManagerModuleName {
+			var lists []string
+			if err := json.Unmarshal(content, &lists); err != nil {
+				return nil, fmt.Errorf("unmarshal message to ConfigMap list from db failed, err: %v", err)
+			}
+			if len(lists) == 0 {
+				// Kubelet skips an optional source on NotFound and waits for a required one.
+				return nil, apierrors.NewNotFound(api.Resource("configmaps"), name)
+			}
+			return handleConfigMapFromMetaDB(&lists)
 		}
 		return handleConfigMapFromMetaManager(content)
 	}
@@ -74,7 +85,12 @@ func (c *configMaps) Get(name string) (*api.ConfigMap, error) {
 		return remoteGet()
 	}
 
-	return handleConfigMapFromMetaDB(metas)
+	configMap, err := handleConfigMapFromMetaDB(metas)
+	var statusErr *apierrors.StatusError
+	if !errors.As(err, &statusErr) || !connect.IsConnected() {
+		return configMap, err
+	}
+	return refresh(err, remoteGet)
 }
 
 func handleConfigMapFromMetaDB(lists *[]string) (*api.ConfigMap, error) {
@@ -82,6 +98,9 @@ func handleConfigMapFromMetaDB(lists *[]string) (*api.ConfigMap, error) {
 		return nil, fmt.Errorf("ConfigMap length from meta db is %d", len(*lists))
 	}
 
+	if err := objectErrorFrom([]byte((*lists)[0])); err != nil {
+		return nil, err
+	}
 	var configMap api.ConfigMap
 	err := json.Unmarshal([]byte((*lists)[0]), &configMap)
 	if err != nil {
@@ -91,6 +110,9 @@ func handleConfigMapFromMetaDB(lists *[]string) (*api.ConfigMap, error) {
 }
 
 func handleConfigMapFromMetaManager(content []byte) (*api.ConfigMap, error) {
+	if err := objectErrorFrom(content); err != nil {
+		return nil, err
+	}
 	var configMap api.ConfigMap
 	err := json.Unmarshal(content, &configMap)
 	if err != nil {

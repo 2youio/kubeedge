@@ -334,10 +334,8 @@ func TestHandleCertificateSigningRequestFromMetaManager(t *testing.T) {
 	emptyContent := []byte("{}")
 
 	csr, err = handleCertificateSigningRequestFromMetaManager(emptyContent)
-	assert.NoError(err)
-	assert.NotNil(csr)
-	assert.Empty(csr.Name)
-	assert.Empty(csr.Spec.Request)
+	assert.ErrorContains(err, "the cloud returned no object")
+	assert.Nil(csr)
 
 	// Test case 4: Partial CSR JSON
 	partialCSR := map[string]interface{}{
@@ -412,4 +410,19 @@ func TestHandleCertificatesSigningRequestResp(t *testing.T) {
 	assert.Error(err)
 	assert.Nil(csr)
 	assert.Contains(err.Error(), "unmarshal message to CertificateSigningRequestResp failed")
+}
+
+func TestHandleCertificateSigningRequest_NotFound(t *testing.T) {
+	notFound, err := json.Marshal(apierrors.NewNotFound(v1.Resource("certificatesigningrequest"), "test-csr"))
+	assert.NoError(t, err)
+
+	result, err := handleCertificateSigningRequestFromMetaManager(notFound)
+	assert.Nil(t, result)
+	assert.True(t, apierrors.IsNotFound(err))
+
+	list, err := json.Marshal([]string{string(notFound)})
+	assert.NoError(t, err)
+	result, err = handleCertificateSigningRequestFromMetaDB(list)
+	assert.Nil(t, result)
+	assert.True(t, apierrors.IsNotFound(err))
 }

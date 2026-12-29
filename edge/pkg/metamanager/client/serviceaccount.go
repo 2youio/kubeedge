@@ -228,13 +228,8 @@ func getTokenRemotely(resource string, tr *authenticationv1.TokenRequest, c *ser
 // refusalReason names why the cloud refused a token request, without logging
 // the reply itself, which may hold a token.
 func refusalReason(content []byte) string {
-	var refusal struct {
-		ErrStatus struct {
-			Message string `json:"message"`
-		} `json:"ErrStatus"`
-	}
-	if json.Unmarshal(content, &refusal) == nil && refusal.ErrStatus.Message != "" {
-		return refusal.ErrStatus.Message
+	if err := statusErrorFrom(content); err != nil {
+		return err.Error()
 	}
 	return fmt.Sprintf("%d bytes without a token or an expiry", len(content))
 }

@@ -78,6 +78,9 @@ func handlePersistentVolumeFromMetaDB(content []byte) (*api.PersistentVolume, er
 		return nil, fmt.Errorf("persistentvolume length from meta db is %d", len(lists))
 	}
 
+	if err := objectErrorFrom([]byte(lists[0])); err != nil {
+		return nil, err
+	}
 	var pv *api.PersistentVolume
 	err = json.Unmarshal([]byte(lists[0]), &pv)
 	if err != nil {
@@ -87,6 +90,9 @@ func handlePersistentVolumeFromMetaDB(content []byte) (*api.PersistentVolume, er
 }
 
 func handlePersistentVolumeFromMetaManager(content []byte) (*api.PersistentVolume, error) {
+	if err := objectErrorFrom(content); err != nil {
+		return nil, err
+	}
 	var pv api.PersistentVolume
 	err := json.Unmarshal(content, &pv)
 	if err != nil {

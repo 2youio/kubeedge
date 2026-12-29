@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeedge/beehive/pkg/common"
@@ -309,4 +310,56 @@ func TestSendImplementation(t *testing.T) {
 			t.Fatal("SendSync is hanging")
 		}
 	})
+}
+
+func TestSendSyncReturnsMetaManagerError(t *testing.T) {
+	beehiveContext.InitContext([]string{common.MsgCtxTypeChannel})
+	beehiveContext.AddModule(&common.ModuleInfo{ModuleName: modules.MetaManagerModuleName, ModuleType: common.MsgCtxTypeChannel})
+	oldTimeout := syncMsgRespTimeout
+	syncMsgRespTimeout = 5 * time.Second
+	defer func() { syncMsgRespTimeout = oldTimeout }()
+
+	go func() {
+		msg, err := beehiveContext.Receive(modules.MetaManagerModuleName)
+		if err != nil {
+			return
+		}
+		beehiveContext.SendResp(*model.NewErrorMessage(&msg, "failed to process remote: not connected"))
+	}()
+	resp, err := newSend().SendSync(model.NewMessage("").BuildRouter("test", "test", "default/lease/x", model.QueryOperation))
+	assert.Nil(t, resp)
+	assert.EqualError(t, err, "failed to process remote: not connected")
+}
+
+func TestRefreshDoesNotWaitForAStalledCloud(t *testing.T) {
+	oldTimeout := refreshTimeout
+	refreshTimeout = 20 * time.Millisecond
+	defer func() { refreshTimeout = oldTimeout }()
+
+	stored := errors.New("stored")
+	release := make(chan struct{})
+	defer close(release)
+	object, err := refresh(stored, func() (*string, error) {
+		<-release
+		return new(string), nil
+	})
+	assert.Nil(t, object)
+	assert.Equal(t, stored, err)
+}
+
+func TestRefreshKeepsTheStoredErrorOnAnInternalError(t *testing.T) {
+	stored := errors.New("stored")
+	object, err := refresh(stored, func() (*string, error) {
+		return nil, apierrors.NewInternalError(errors.New("connection refused"))
+	})
+	assert.Nil(t, object)
+	assert.Equal(t, stored, err)
+}
+
+func TestObjectErrorFrom(t *testing.T) {
+	assert.NoError(t, objectErrorFrom([]byte(`{"metadata":{"name":"x"}}`)))
+	// What an older cloudcore sends when it cannot reach the API server.
+	assert.Error(t, objectErrorFrom([]byte(`{"Op":"Get","URL":"https://apiserver","Err":111}`)))
+	// The typed decode reports this one.
+	assert.NoError(t, objectErrorFrom([]byte(`invalid`)))
 }

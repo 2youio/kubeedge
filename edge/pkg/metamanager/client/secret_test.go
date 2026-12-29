@@ -25,9 +25,11 @@ import (
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
 	api "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/kubeedge/beehive/pkg/core/model"
+	connect "github.com/kubeedge/kubeedge/edge/pkg/common/cloudconnection"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao"
 )
@@ -174,7 +176,7 @@ func TestSecret_Get(t *testing.T) {
 			mockDBError:  errors.New("database error"),
 			mockSendResult: func(message *model.Message) (*model.Message, error) {
 				resp := model.NewMessage(message.GetID())
-				resp.Content = errors.New("error from remote")
+				resp.Content = apierrors.NewInternalError(errors.New("error from remote"))
 				return resp, nil
 			},
 			expectedSecret: nil,
@@ -325,8 +327,8 @@ func TestHandleSecretFromMetaManager(t *testing.T) {
 	emptyContent := []byte("{}")
 
 	result, err = handleSecretFromMetaManager(emptyContent)
-	assert.NoError(err)
-	assert.Equal(&api.Secret{}, result)
+	assert.ErrorContains(err, "the cloud returned no object")
+	assert.Nil(result)
 
 	// Test case 3: Invalid JSON
 	invalidContent := []byte(`{"invalid": json}`)
@@ -343,4 +345,62 @@ func TestHandleSecretFromMetaManager(t *testing.T) {
 	assert.NoError(err)
 	assert.Equal("partial-secret", result.Name)
 	assert.Nil(result.Data)
+}
+
+func TestSecretsGet_NotFound(t *testing.T) {
+	notFound, err := json.Marshal(apierrors.NewNotFound(api.Resource("secret"), "test-secret"))
+	assert.NoError(t, err)
+	forbidden, err := json.Marshal(apierrors.NewForbidden(api.Resource("secret"), "test-secret", fmt.Errorf("denied")))
+	assert.NoError(t, err)
+	found, err := json.Marshal(&api.Secret{ObjectMeta: metav1.ObjectMeta{Name: "test-secret"}})
+	assert.NoError(t, err)
+
+	reply := &model.Message{Content: found}
+	var replyErr error
+	useRealDB(t)
+	key := "default/secret/test-secret"
+	storeMeta(t, key, model.ResourceTypeSecret, json.RawMessage(notFound))
+	t.Cleanup(func() { _ = dao.DeleteMetaByKey(key) })
+	mockSend := &mockSendInterface{
+		sendSyncFunc: func(*model.Message) (*model.Message, error) {
+			return reply, replyErr
+		},
+	}
+	secrets := newSecrets("default", mockSend)
+	defer connect.SetConnected(connect.IsConnected())
+
+	connect.SetConnected(false)
+	result, err := secrets.Get("test-secret")
+	assert.Nil(t, result)
+	assert.True(t, apierrors.IsNotFound(err))
+
+	connect.SetConnected(true)
+	reply = &model.Message{Content: forbidden}
+	result, err = secrets.Get("test-secret")
+	assert.Nil(t, result)
+	assert.True(t, apierrors.IsForbidden(err))
+
+	replyErr = fmt.Errorf("timeout")
+	result, err = secrets.Get("test-secret")
+	assert.Nil(t, result)
+	assert.True(t, apierrors.IsNotFound(err))
+
+	reply, replyErr = &model.Message{Content: found}, nil
+	result, err = secrets.Get("test-secret")
+	if assert.NoError(t, err) {
+		assert.Equal(t, "test-secret", result.Name)
+	}
+
+	reply = model.NewMessage("").BuildRouter(modules.MetaManagerModuleName, "", "", model.ResponseOperation).FillBody([]string{string(found)})
+	result, err = secrets.Get("test-secret")
+	if assert.NoError(t, err) {
+		assert.Equal(t, "test-secret", result.Name)
+	}
+
+	assert.NoError(t, dao.DeleteMetaByKey(key))
+	connect.SetConnected(false)
+	reply = model.NewMessage("").BuildRouter(modules.MetaManagerModuleName, "", "", model.ResponseOperation).FillBody([]string(nil))
+	result, err = secrets.Get("test-secret")
+	assert.Nil(t, result)
+	assert.True(t, apierrors.IsNotFound(err))
 }

@@ -283,8 +283,8 @@ func TestHandleNodeFromMetaManager(t *testing.T) {
 	emptyContent := []byte(`{}`)
 
 	result, err = handleNodeFromMetaManager(emptyContent)
-	assert.NoError(err)
-	assert.Equal(&api.Node{}, result)
+	assert.ErrorContains(err, "the cloud returned no object")
+	assert.Nil(result)
 
 	// Test case 3: Invalid JSON
 	invalidContent := []byte(`{"invalid": json}`)
@@ -293,6 +293,21 @@ func TestHandleNodeFromMetaManager(t *testing.T) {
 	assert.Error(err)
 	assert.Nil(result)
 	assert.Contains(err.Error(), "unmarshal message to node failed")
+}
+
+func TestHandleNode_NotFound(t *testing.T) {
+	notFound, err := json.Marshal(errors.NewNotFound(api.Resource("nodes"), "test-node"))
+	assert.NoError(t, err)
+
+	result, err := handleNodeFromMetaManager(notFound)
+	assert.Nil(t, result)
+	assert.True(t, errors.IsNotFound(err))
+
+	list, err := json.Marshal([]string{string(notFound)})
+	assert.NoError(t, err)
+	result, err = handleNodeFromMetaDB(list)
+	assert.Nil(t, result)
+	assert.True(t, errors.IsNotFound(err))
 }
 
 func TestHandleNodeResp(t *testing.T) {
