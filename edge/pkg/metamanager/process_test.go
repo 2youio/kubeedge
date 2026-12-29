@@ -133,6 +133,7 @@ func TestProcessInsert(t *testing.T) {
 	}
 	message.Header.ParentID = message.GetID()
 	message.Content = &coordinationv1.Lease{
+		TypeMeta: metav1.TypeMeta{APIVersion: "coordination.k8s.io/v1", Kind: "Lease"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "leaseName",
 			Namespace: "default",
@@ -165,6 +166,7 @@ func TestProcessInsert(t *testing.T) {
 	}
 	message.Header.ParentID = message.GetID()
 	message.Content = &coordinationv1.Lease{
+		TypeMeta: metav1.TypeMeta{APIVersion: "coordination.k8s.io/v1", Kind: "Lease"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "leaseName",
 			Namespace: "default",
@@ -358,6 +360,7 @@ func TestProcessUpdate(t *testing.T) {
 	message.Header.ParentID = message.GetID()
 	holderIdentity := testHolderIdentity
 	message.Content = &coordinationv1.Lease{
+		TypeMeta: metav1.TypeMeta{APIVersion: "coordination.k8s.io/v1", Kind: "Lease"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "leaseName2",
 			Namespace: "default",
@@ -392,6 +395,7 @@ func TestProcessUpdate(t *testing.T) {
 	message.Header.ParentID = message.GetID()
 	holderIdentity = testHolderIdentity
 	message.Content = &coordinationv1.Lease{
+		TypeMeta: metav1.TypeMeta{APIVersion: "coordination.k8s.io/v1", Kind: "Lease"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "leaseName2",
 			Namespace: "default",
