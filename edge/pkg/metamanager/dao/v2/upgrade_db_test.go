@@ -18,6 +18,7 @@ package v2
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -293,6 +294,106 @@ func TestUpgradeMetaV2Save(t *testing.T) {
 			RequireConfirmation: true,
 		})
 		require.NoError(t, err)
+	})
+}
+
+func TestUpgradeMetaV2Waiting(t *testing.T) {
+	confirm := &operationv1alpha2.NodeUpgradeJobSpec{Version: "v1.20.0", RequireConfirmation: true}
+	noConfirm := &operationv1alpha2.NodeUpgradeJobSpec{Version: "v1.20.0"}
+
+	var updateErr error
+
+	// newDao returns a dao with one row at most.
+	newDao := func(t *testing.T) (*Upgrade, **MetaV2) {
+		row := new(*MetaV2)
+		patches := gomonkey.NewPatches()
+		t.Cleanup(patches.Reset)
+		patches.ApplyFunc(onlyOneUpgradeRowByGVR, func(orm.Ormer, string) (*MetaV2, error) {
+			if *row == nil {
+				return nil, nil
+			}
+			found := **row
+			return &found, nil
+		})
+		ormerMock := beego.NewMockOrmer(gomock.NewController(t))
+		ormerMock.EXPECT().Insert(gomock.Any()).DoAndReturn(func(md interface{}) (int64, error) {
+			*row = md.(*MetaV2)
+			return 1, nil
+		}).AnyTimes()
+		ormerMock.EXPECT().Delete(gomock.Any()).DoAndReturn(func(interface{}, ...string) (int64, error) {
+			*row = nil
+			return 1, nil
+		}).AnyTimes()
+		ormerMock.EXPECT().Update(gomock.Any(), "Value").DoAndReturn(func(md interface{}, _ ...string) (int64, error) {
+			if updateErr != nil {
+				return 0, updateErr
+			}
+			*row = md.(*MetaV2)
+			return 1, nil
+		}).AnyTimes()
+		return &Upgrade{db: ormerMock}, row
+	}
+
+	t.Run("waiting upgrade starts once and then stays", func(t *testing.T) {
+		dao, row := newDao(t)
+		require.NoError(t, dao.Save("test-job", "test-node", confirm))
+		jobname, nodename, spec, err := dao.Start()
+		require.NoError(t, err)
+		assert.Equal(t, "test-job", jobname)
+		assert.Equal(t, "test-node", nodename)
+		assert.Equal(t, confirm, spec)
+
+		_, _, spec, err = dao.Start()
+		require.NoError(t, err)
+		assert.Nil(t, spec)
+
+		require.NoError(t, dao.DeleteWaiting())
+		assert.NotNil(t, *row)
+		jobname, _, spec, err = dao.Get()
+		require.NoError(t, err)
+		assert.Equal(t, "test-job", jobname)
+		assert.Equal(t, confirm, spec)
+	})
+
+	t.Run("upgrade still waits when it can't be started", func(t *testing.T) {
+		dao, _ := newDao(t)
+		require.NoError(t, dao.Save("test-job", "test-node", confirm))
+		updateErr = errors.New("test error")
+		_, _, _, err := dao.Start()
+		require.ErrorIs(t, err, updateErr)
+		updateErr = nil
+		_, _, spec, err := dao.Start()
+		require.NoError(t, err)
+		assert.Equal(t, confirm, spec)
+	})
+
+	t.Run("waiting upgrade is deleted", func(t *testing.T) {
+		dao, row := newDao(t)
+		require.NoError(t, dao.Save("test-job", "test-node", confirm))
+		require.NoError(t, dao.DeleteWaiting())
+		assert.Nil(t, *row)
+		_, _, spec, err := dao.Start()
+		require.NoError(t, err)
+		assert.Nil(t, spec)
+	})
+
+	t.Run("upgrade without confirmation never waits", func(t *testing.T) {
+		dao, row := newDao(t)
+		require.NoError(t, dao.Save("test-job", "test-node", noConfirm))
+		_, _, spec, err := dao.Start()
+		require.NoError(t, err)
+		assert.Nil(t, spec)
+		require.NoError(t, dao.DeleteWaiting())
+		assert.NotNil(t, *row)
+	})
+
+	t.Run("unreadable record is deleted", func(t *testing.T) {
+		dao, row := newDao(t)
+		*row = &MetaV2{Key: dao.key("test-job", "test-node"), Value: "{"}
+		_, _, _, err := dao.Start()
+		require.Error(t, err)
+		require.NoError(t, dao.DeleteWaiting())
+		assert.Nil(t, *row)
 	})
 }
 
