@@ -18,6 +18,7 @@ package util
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 
@@ -179,6 +180,20 @@ func TestParseValue(t *testing.T) {
 			s:            "{url=http://x,b=c}",
 			expectResult: []string{"url=http://x", "b=c"},
 		},
+		// Test case 10: Separators in and after quotation marks
+		{
+			s:            `{"a:b": "c:d,e", f:g:h, i :"j"}`,
+			expectResult: map[string]string{"a:b": "c:d,e", "f": "g:h", "i": "j"},
+		},
+		{
+			s:            `{"https://a","https://b"}`,
+			expectResult: []string{"https://a", "https://b"},
+		},
+		// Test case 11: Values of different types
+		{
+			s:            `{"a":1,"b":"c"}`,
+			expectResult: map[string]interface{}{"a": 1, "b": "c"},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -218,6 +233,28 @@ func TestParseArray(t *testing.T) {
 		{
 			s:            `{"1", "2", "3"}`,
 			expectResult: []string{"1", "2", "3"},
+		},
+		// Test case 6: The first item does not decide the type
+		{
+			s:            `{1, a}`,
+			expectResult: []string{"1", "a"},
+		},
+		{
+			s:            `{ 1, 2}`,
+			expectResult: []string{"1", "2"},
+		},
+		{
+			s:            `{1, 2.5}`,
+			expectResult: []float64{1, 2.5},
+		},
+		{
+			s:            `{2.5, a}`,
+			expectResult: []string{"2.5", "a"},
+		},
+		// Test case 7: Separators in quotation marks
+		{
+			s:            `{"a,b", "https://c",d"e,f"g,}`,
+			expectResult: []string{"a,b", "https://c", `d"e`, `f"g`, ""},
 		},
 	}
 
@@ -587,5 +624,66 @@ func TestParseSetPassword(t *testing.T) {
 			assert.Equal(t, c.want, cfg.Modules.EventBus.MqttPassword)
 			assert.EqualValues(t, 7, cfg.Modules.EdgeHub.Heartbeat)
 		})
+	}
+}
+
+func TestConvertTargetValueNumbers(t *testing.T) {
+	int32Value := int32(7)
+	cases := []struct {
+		value interface{}
+		want  interface{} // or the zero value of the type that cannot hold the value
+		ok    bool
+	}{
+		{255, uint8(255), true},
+		{300, uint8(0), false},
+		{-1, uint8(0), false},
+		{-1, uint64(0), false},
+		{5000000000, int32(0), false},
+		{7.0, int32(7), true},
+		{7.5, int32(0), false},
+		{1e30, int64(0), false},
+		{math.Exp2(63), int64(0), false},
+		{math.NaN(), int64(0), false},
+		{0.1, float32(0.1), true},
+		{1e300, float32(0), false},
+		{7, 7.0, true},
+		{7, &int32Value, true},
+		{7.5, new(int32), false},
+		{65, new(string), false},
+	}
+	for _, c := range cases {
+		targetType := reflect.TypeOf(c.want)
+		t.Run(fmt.Sprintf("%v to %s", c.value, targetType), func(t *testing.T) {
+			got, err := convertTargetValue(targetType, reflect.ValueOf(c.value))
+			if !c.ok {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, c.want, got.Interface())
+		})
+	}
+}
+
+func TestParseSetRefusesLossyValue(t *testing.T) {
+	const convert = ": Convert to target value failed, err: "
+	for _, c := range []struct{ set, want string }{
+		{"modules.eventBus.mqttQOS=300",
+			"Modules.EventBus.MqttQOS" + convert + "The number does not fit type uint8"},
+		{"modules.edged.tailoredKubeletConfig.syncFrequency=s3cr3t",
+			"Modules.Edged.TailoredKubeletConfig.SyncFrequency" + convert +
+				"The value does not fit type v1.Duration, or has a field that it lacks"},
+		{`Modules.Edged.TailoredKubeletConfig.RegisterWithTaints[0]={"key":"k","valu":"s3cr3t"}`,
+			"Modules.Edged.TailoredKubeletConfig.RegisterWithTaints" +
+				": Convert to elem value failed, err: The value does not fit type v1.Taint, or has a field that it lacks"},
+		{`modules.edged.tailoredKubeletConfig.evictionHard={"k":"s3cr3t","j":5}`,
+			"Modules.Edged.TailoredKubeletConfig.EvictionHard" + convert +
+				"The value does not fit type map[string]string, or has a field that it lacks"},
+		{`modules.metaManager.metaServer={"dummyServer":"s3cr3t"}`,
+			"Modules.MetaManager.MetaServer" + convert +
+				"Provided value type map[string]string does not match target type *v1alpha2.MetaServer"},
+	} {
+		err := ParseSet(v1alpha2.NewDefaultEdgeCoreConfig(), c.set)
+		assert.EqualError(t, err, c.want, c.set)
 	}
 }
