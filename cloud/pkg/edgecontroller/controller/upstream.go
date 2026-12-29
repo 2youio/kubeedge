@@ -453,7 +453,7 @@ func (uc *UpstreamController) updatePodStatus() {
 						continue
 					}
 					if err != nil {
-						uc.podStatusResponse(msg, err)
+						uc.podStatusResponse(msg, toAPIStatusError(err))
 						klog.Warningf("message: %s, pod is nil, namespace: %s, name: %s, error: %s", msg.GetID(), namespace, podStatus.Name, err)
 						continue
 					}
@@ -494,7 +494,7 @@ func (uc *UpstreamController) updatePodStatus() {
 					getPod.Status = status
 
 					if updatedPod, err := uc.kubeClient.CoreV1().Pods(getPod.Namespace).UpdateStatus(utilcontext.FromMessage(context.Background(), msg), getPod, metaV1.UpdateOptions{}); err != nil {
-						uc.podStatusResponse(msg, err)
+						uc.podStatusResponse(msg, toAPIStatusError(err))
 						klog.Warningf("message: %s, update pod status failed with error: %s, namespace: %s, name: %s", msg.GetID(), err, getPod.Namespace, getPod.Name)
 					} else {
 						klog.V(5).Infof("message: %s, update pod status successfully, namespace: %s, name: %s", msg.GetID(), updatedPod.Namespace, updatedPod.Name)
@@ -796,7 +796,7 @@ func queryInner(uc *UpstreamController, msg model.Message, queryType string) {
 			return
 		}
 		resMsg := model.NewMessage(msg.GetID()).
-			FillBody(err).
+			FillBody(toAPIStatusError(err)).
 			BuildRouter(modules.EdgeControllerModuleName, constants.GroupResource, resource, model.ResponseOperation)
 		err = uc.messageLayer.Response(*resMsg)
 		if err != nil {
@@ -1266,7 +1266,7 @@ func (uc *UpstreamController) deletePod() {
 			if err != nil && !errors.IsNotFound(err) && !strings.Contains(err.Error(), "The object might have been deleted and then recreated") {
 				klog.Warningf("Failed to delete pod, namespace: %s, name: %s, err: %v", namespace, name, err)
 				resMsg = model.NewMessage(msg.GetID()).
-					FillBody(err).
+					FillBody(toAPIStatusError(err)).
 					BuildRouter(modules.EdgeControllerModuleName, constants.GroupResource, msg.GetResource(), model.ResponseOperation)
 			} else {
 				resMsg = model.NewMessage(msg.GetID()).
@@ -1641,8 +1641,8 @@ func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.
 	return uc, nil
 }
 
-// toAPIStatusError makes sure an error returned to the edge in an ObjectResp is
-// an API status error. The edge decodes ObjectResp.Err as apierrors.StatusError,
+// toAPIStatusError makes sure an error returned to the edge, alone or in an
+// ObjectResp, is an API status error. The edge decodes it as apierrors.StatusError,
 // so any other error type (for example a *url.Error when kube-apiserver cannot be
 // reached) would arrive as an empty StatusError and be treated as success.
 // A wrapped *StatusError is unwrapped so that its code and reason (for example

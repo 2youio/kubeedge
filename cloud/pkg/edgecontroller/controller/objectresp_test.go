@@ -320,3 +320,34 @@ func TestUpstreamNonAPIErrorResponses(t *testing.T) {
 		})
 	}
 }
+
+// A failed query is answered with the error itself, not an ObjectResp. A non-API
+// error must reach the edge as an API error, or the edge decodes an empty object.
+func TestQueryNonAPIErrorReachesEdge(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	client.PrependReactor("get", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, newConnRefusedError()
+	})
+	layer := &responseLayer{responses: make(chan model.Message, 1)}
+	uc := &UpstreamController{kubeClient: client, messageLayer: layer}
+
+	msg := model.NewMessage("").BuildRouter("edged", "meta", "node/edge-1/null/persistentvolume/pv-1", model.QueryOperation)
+	queryInner(uc, *msg, "persistentvolume")
+
+	select {
+	case resp := <-layer.responses:
+		data, err := resp.GetContentData()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got apierrors.StatusError
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !apierrors.IsInternalError(&got) || !strings.Contains(got.Error(), newConnRefusedError().Error()) {
+			t.Errorf("the edge got %s, want an internal error with the cause", data)
+		}
+	default:
+		t.Fatal("no response was sent")
+	}
+}
