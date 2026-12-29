@@ -19,6 +19,7 @@ package application
 import (
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"reflect"
 	"strings"
 	"testing"
@@ -111,7 +112,11 @@ func TestProcessApplicationKubeEdgeOwnObjects(t *testing.T) {
 	for _, key := range []string{"/core/v1/configmaps/ns/settings", "/rules.kubeedge.io/v1/rules/ns/rule", "/policy/v1/poddisruptionbudgets/ns/pdb"} {
 		for _, verb := range writeVerbs {
 			center, requests := recordingAPIServer(t)
-			if _, err := center.ProcessApplication(newApp(t, verb, key, "")); err != nil {
+			app := newApp(t, verb, key, "")
+			if verb == metaserver.Create {
+				app.Key = path.Dir(key) + "/null"
+			}
+			if _, err := center.ProcessApplication(app); err != nil {
 				t.Errorf("%s %s: error = %v, want none", verb, key, err)
 			}
 			if len(*requests) != 1 {
@@ -123,18 +128,18 @@ func TestProcessApplicationKubeEdgeOwnObjects(t *testing.T) {
 
 func TestProcessApplicationSubresource(t *testing.T) {
 	const key = "/apps/v1/deployments/ns/web"
-	const path = "/apis/apps/v1/namespaces/ns/deployments/web"
+	const url = "/apis/apps/v1/namespaces/ns/deployments/web"
 	tests := []struct {
 		verb        metaserver.ApplicationVerb
 		subresource string
 		want        []string
 	}{
-		{metaserver.Get, "", []string{"GET " + path}},
-		{metaserver.Get, "scale", []string{"GET " + path + "/scale"}},
-		{metaserver.Delete, "", []string{"DELETE " + path}},
-		{metaserver.Delete, "scale", []string{"DELETE " + path + "/scale"}},
-		{metaserver.Update, "scale", []string{"PUT " + path + "/scale"}},
-		{metaserver.Patch, "scale", []string{"PATCH " + path + "/scale"}},
+		{metaserver.Get, "", []string{"GET " + url}},
+		{metaserver.Get, "scale", []string{"GET " + url + "/scale"}},
+		{metaserver.Delete, "", []string{"DELETE " + url}},
+		{metaserver.Delete, "scale", []string{"DELETE " + url + "/scale"}},
+		{metaserver.Update, "scale", []string{"PUT " + url + "/scale"}},
+		{metaserver.Patch, "scale", []string{"PATCH " + url + "/scale"}},
 		// These have no subresource in kube-apiserver, so they must not turn into the objects.
 		{metaserver.List, "scale", nil},
 		{metaserver.Watch, "scale", nil},
@@ -226,5 +231,38 @@ func TestProcessWatchAppChecksRequest(t *testing.T) {
 	}
 	if err := center.processWatchApp(newApp(t, metaserver.Watch, "/apps/v1/deployments/ns/null", "scale")); !apierrors.IsMethodNotSupported(err) {
 		t.Errorf("watch of deployments/scale: error = %v, want MethodNotSupported", err)
+	}
+}
+
+// The client takes the name of a created or updated object from the body, but MetaServer has
+// checked the pod's right for the name in the key.
+func TestProcessApplicationNameInBody(t *testing.T) {
+	const account = "/core/v1/serviceaccounts/ns/allowed"
+	tests := []struct {
+		verb                   metaserver.ApplicationVerb
+		key, subresource, body string
+		refused                func(error) bool // nil means that the request passes
+	}{
+		{metaserver.Create, "/core/v1/configmaps/ns/null", "", "any", nil},
+		{metaserver.Create, account, "token", "allowed", nil},
+		{metaserver.Create, account, "token", "other", apierrors.IsBadRequest},
+		{metaserver.Create, account, "", "other", apierrors.IsMethodNotSupported},
+		{metaserver.Create, account, "", "allowed", apierrors.IsMethodNotSupported},
+		{metaserver.Update, account, "", "allowed", nil},
+		{metaserver.Update, account, "", "other", apierrors.IsBadRequest},
+		{metaserver.UpdateStatus, account, "status", "allowed", nil},
+		{metaserver.UpdateStatus, account, "status", "other", apierrors.IsBadRequest},
+	}
+	for _, tt := range tests {
+		center, requests := recordingAPIServer(t)
+		app := newApp(t, tt.verb, tt.key, tt.subresource)
+		app.ReqBody = []byte(`{"apiVersion":"v1","kind":"Object","metadata":{"name":"` + tt.body + `"}}`)
+		_, err := center.ProcessApplication(app)
+		if tt.refused == nil && (err != nil || len(*requests) != 1) {
+			t.Errorf("%s %s %q with %q: error = %v, requests = %v, want one request", tt.verb, tt.key, tt.subresource, tt.body, err, *requests)
+		}
+		if tt.refused != nil && (!tt.refused(err) || len(*requests) != 0) {
+			t.Errorf("%s %s %q with %q: error = %v, requests = %v, want a refusal", tt.verb, tt.key, tt.subresource, tt.body, err, *requests)
+		}
 	}
 }

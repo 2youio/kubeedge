@@ -332,6 +332,10 @@ func (r *REST) watch(ctx context.Context, options *metainternalversion.ListOptio
 }
 
 func (r *REST) Create(ctx context.Context, obj runtime.Object, _ rest.ValidateObjectFunc, options *metav1.CreateOptions) (runtime.Object, error) {
+	info, _ := apirequest.RequestInfoFrom(ctx)
+	if err := metaserver.CheckNameInBody(obj, info.Name); err != nil {
+		return nil, err
+	}
 	obj, err := func() (runtime.Object, error) {
 		app, err := r.Agent.Generate(ctx, metaserver.Create, *options, obj)
 		if err != nil {

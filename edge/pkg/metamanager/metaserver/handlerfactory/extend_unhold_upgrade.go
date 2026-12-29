@@ -33,7 +33,9 @@ import (
 	"github.com/kubeedge/kubeedge/keadm/cmd/keadm/app/cmd/util/metaclient"
 )
 
-func (f *Factory) UnholdUpgrade() http.Handler {
+// UnholdUpgrade takes the pod from the body, as <namespace>/<name>. requestNamespace is the namespace
+// that the client's right was checked for, "" for all namespaces.
+func (f *Factory) UnholdUpgrade(requestNamespace string) http.Handler {
 	h := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		ctx := req.Context()
 		logger := klog.FromContext(ctx).WithName("unholdUpgrade")
@@ -52,6 +54,10 @@ func (f *Factory) UnholdUpgrade() http.Handler {
 			return
 		}
 		namespace, name := parts[0], parts[1]
+		if requestNamespace != "" && namespace != requestNamespace {
+			http.Error(w, "the namespace of the pod does not match the path of the request", http.StatusBadRequest)
+			return
+		}
 
 		// use kubeclient to get pod metadata
 		clientset, err := metaclient.KubeClient()
