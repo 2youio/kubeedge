@@ -608,6 +608,8 @@ func TestParseSetPassword(t *testing.T) {
 		{"quoted field syntax", field + `"abc,def=ghi",modules.edgeHub.heartbeat=7`, "abc,def=ghi", ""},
 		{"unclosed quote in the last field", "modules.edgeHub.heartbeat=7," + field + `a"b`, `a"b`, ""},
 		{"unclosed brace in the last field", "modules.edgeHub.heartbeat=7," + field + `{ab`, `{ab`, ""},
+		{"only a double quote", "modules.edgeHub.heartbeat=7," + field + `"`, `"`, ""},
+		{"only a single quote", field + `',modules.edgeHub.heartbeat=7`, `'`, ""},
 		{"unclosed quote", field + `s3cr3t"b,modules.edgeHub.heartbeat=7`, "", hidden},
 		{"quotes in two fields", field + `s3cr3t"b,modules.eventBus.mqttUsername=c"d`, "", hidden},
 		{"unclosed brace", field + `s3cr3t{b,modules.edgeHub.heartbeat=7`, "", hidden},
@@ -625,6 +627,10 @@ func TestParseSetPassword(t *testing.T) {
 			assert.EqualValues(t, 7, cfg.Modules.EdgeHub.Heartbeat)
 		})
 	}
+}
+
+func TestParseArrayQuoteItem(t *testing.T) {
+	assert.Equal(t, []string{`"`}, parseValue(`{"}`))
 }
 
 func TestConvertTargetValueNumbers(t *testing.T) {

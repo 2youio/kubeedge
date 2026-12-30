@@ -221,7 +221,7 @@ func parseItems[T any](vals []string, parse func(string) (T, error)) ([]T, bool)
 func trimStringVal(s string) string {
 	// trim space
 	s = strings.TrimSpace(s)
-	if (strings.HasPrefix(s, "'") && strings.HasSuffix(s, "'")) || (strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\"")) {
+	if len(s) > 1 && ((strings.HasPrefix(s, "'") && strings.HasSuffix(s, "'")) || (strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\""))) {
 		// trim paired single or double quotation marks
 		s = s[1 : len(s)-1]
 	}
