@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -39,6 +41,23 @@ import (
 	"github.com/kubeedge/kubeedge/pkg/metaserver"
 )
 
+const watchSyncKey = "SyncWatchApp"
+
+var (
+	// reconnectSyncDelay leaves cloudhub time to set up the message pool of the new connection.
+	// It drops what it queued for the node before that, and synccontroller sends it later.
+	reconnectSyncDelay = time.Second
+	// reconnectSyncSpread is the most that is added to it at random, because after a cloudcore
+	// restart all nodes connect at once and cloudcore serves their syncs in turn.
+	reconnectSyncSpread = 5 * time.Second
+	// A sync is repeated while the cloud refuses a watch, as it does until the informer of the
+	// watch has synced. Some refusals last, and cloudcore serves the syncs of all nodes in turn, so
+	// the delay grows with the time since the first refusal, between these two.
+	minRefusedDelay, maxRefusedDelay = 5 * time.Second, 30 * time.Minute
+)
+
+var errWatchesRefused = errors.New("the cloud refused some watches")
+
 var DefaultAgent = NewApplicationAgent()
 
 // Agent used for generating application and do apply
@@ -47,12 +66,16 @@ type Agent struct {
 	Applications sync.Map
 	// watchSyncQueue store the watch request sync message
 	watchSyncQueue workqueue.RateLimitingInterface
+	// refusedSince is when the cloud first refused a watch in a sync, or nil if it accepted all of
+	// them in the last one or there is a new connection since.
+	refusedSince atomic.Pointer[time.Time]
 }
 
 // NewApplicationAgent create edge agent for list/watch
 func NewApplicationAgent() *Agent {
 	defaultAgent := &Agent{
-		watchSyncQueue: workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()),
+		watchSyncQueue: workqueue.NewRateLimitingQueue(
+			workqueue.NewItemExponentialFailureRateLimiter(5*time.Second, 2*time.Minute)),
 	}
 
 	go wait.Until(func() {
@@ -169,8 +192,17 @@ func (a *Agent) GC() {
 	})
 }
 
+// OnCloudConnected sends the watches opened through the cloud to it again, because a restarted
+// cloudcore has lost its listeners (KEDEV-1280). Clients need not list again: cloudcore sends all
+// objects of a watch it did not know, and its synccontroller the deletes that the node missed.
+func (a *Agent) OnCloudConnected() {
+	a.refusedSince.Store(nil)
+	a.watchSyncQueue.Forget(watchSyncKey)
+	a.watchSyncQueue.AddAfter(watchSyncKey, reconnectSyncDelay+time.Duration(rand.Int63n(int64(reconnectSyncSpread))))
+}
+
 func (a *Agent) SyncWatchAppOnConnected() {
-	a.watchSyncQueue.Add("SyncWatchApp")
+	a.watchSyncQueue.Add(watchSyncKey)
 }
 
 func (a *Agent) watchSync() {
@@ -186,16 +218,31 @@ func (a *Agent) processNextWorkItem() bool {
 	defer a.watchSyncQueue.Done(key)
 
 	err := a.syncWatchApplications()
-	if err == nil {
-		a.watchSyncQueue.Forget(key)
+	if err != nil && !errors.Is(err, errWatchesRefused) {
+		a.watchSyncQueue.AddRateLimited(key)
 		return true
 	}
-
-	a.watchSyncQueue.AddRateLimited(key)
+	a.watchSyncQueue.Forget(key)
+	if err == nil {
+		a.refusedSince.Store(nil)
+		return true
+	}
+	var refused time.Duration
+	if since := a.refusedSince.Load(); since != nil {
+		refused = time.Since(*since)
+	} else {
+		now := time.Now()
+		a.refusedSince.Store(&now)
+	}
+	a.watchSyncQueue.AddAfter(key, min(max(refused, minRefusedDelay), maxRefusedDelay))
 	return true
 }
 
 func (a *Agent) syncWatchApplications() error {
+	if !connect.IsConnected() {
+		// OnCloudConnected syncs them. Until then the messages would only pile up in edgehub.
+		return nil
+	}
 	watchApps := a.listWatchApplications()
 
 	msg := model.NewMessage("").SetRoute(metaserver.MetaServerSource, modules.DynamicControllerModuleGroup).FillBody(watchApps)
@@ -213,9 +260,25 @@ func (a *Agent) syncWatchApplications() error {
 		return err
 	}
 
-	klog.Errorf("failed to process watch apps: %+v", failedWatchApps)
+	if len(failedWatchApps) > 0 {
+		klog.Errorf("failed to process watch apps: %+v", failedWatchApps)
+	}
+	if a.anyOpen(failedWatchApps) {
+		return errWatchesRefused
+	}
 
 	return nil
+}
+
+// anyOpen reports whether a client still uses one of apps. A watch that failed to open counts as
+// closed: its client watches only the local store.
+func (a *Agent) anyOpen(apps map[string]metaserver.Application) bool {
+	for id := range apps {
+		if app, ok := a.Applications.Load(id); ok && app.(*metaserver.Application).LastCloseTime().IsZero() {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Agent) listWatchApplications() map[string]metaserver.Application {
