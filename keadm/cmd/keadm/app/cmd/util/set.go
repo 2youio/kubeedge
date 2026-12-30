@@ -71,18 +71,19 @@ func parseSetByComma(set string) []string {
 // ParseSetByEqual splits a set line according to the first equal: a value can have more.
 //
 // A set line is of the form ["name1=value1","name2=value2"]
-func parseSetByEqual(set []string) ([]string, []string) {
+func parseSetByEqual(set []string) ([]string, []string, error) {
 	var names []string
 	var vals []string
-	for _, s := range set {
+	for i, s := range set {
 		name, val, found := strings.Cut(s, "=")
 		if !found {
-			continue
+			// Without the item: it can be a part of a password.
+			return nil, nil, fmt.Errorf("item %d has no equals sign, a value with a comma must be in double quotes", i+1)
 		}
 		names = append(names, name)
 		vals = append(vals, val)
 	}
-	return names, vals
+	return names, vals, nil
 }
 
 // ParseSetValue parses the value in the splited set line.
@@ -623,10 +624,34 @@ func parseTag(cfg interface{}, name string) string {
 	return parseName
 }
 
+// startsWithField returns whether the first part of the name is a field of the config.
+func startsWithField(cfg interface{}, name string) bool {
+	first, _, _ := strings.Cut(name, ".")
+	first, _, _ = strings.Cut(first, "[")
+	cfgType := reflect.TypeOf(cfg).Elem()
+	if isFirstLetterUpper(first) {
+		_, found := cfgType.FieldByName(first)
+		return found
+	}
+	for i := 0; i < cfgType.NumField(); i++ {
+		if tag, _, _ := strings.Cut(cfgType.Field(i).Tag.Get("json"), ","); tag != "" && tag == first {
+			return true
+		}
+	}
+	return false
+}
+
 func ParseSet(cfg interface{}, set string) error {
 	sets := parseSetByComma(set)
-	names, vals := parseSetByEqual(sets)
+	names, vals, err := parseSetByEqual(sets)
+	if err != nil {
+		return err
+	}
 	for i, val := range vals {
+		if !startsWithField(cfg, names[i]) {
+			// Without the name: it can be a part of a password.
+			return fmt.Errorf("item %d does not start with a field of the config, a value with a comma must be in double quotes", i+1)
+		}
 		if keadmset.MayHideField(val) {
 			// Without the value: it can be a password.
 			return fmt.Errorf("%s: a double quote or brace inside the value takes in the text after it", names[i])

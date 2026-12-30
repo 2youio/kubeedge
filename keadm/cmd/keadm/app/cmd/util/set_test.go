@@ -76,6 +76,7 @@ func TestParseSetByEqual(t *testing.T) {
 		set         []string
 		expectNames []string
 		expectVals  []string
+		err         string
 	}{
 		{
 			set:         []string{"name1=value1", "name2=value2", "name3=value3"},
@@ -83,9 +84,8 @@ func TestParseSetByEqual(t *testing.T) {
 			expectVals:  []string{"value1", "value2", "value3"},
 		},
 		{
-			set:         []string{"name1value1", "name2=value2", "name3=value3"},
-			expectNames: []string{"name2", "name3"},
-			expectVals:  []string{"value2", "value3"},
+			set: []string{"name1=value1", "name2value2", "name3=value3"},
+			err: "item 2 has no equals sign, a value with a comma must be in double quotes",
 		},
 		{
 			set:         []string{"name1=dmFsdWU=", "name2=dmFsdQ==", "name3={a=b,c=d}"},
@@ -94,7 +94,12 @@ func TestParseSetByEqual(t *testing.T) {
 		},
 	}
 	for _, tc := range testCases {
-		names, vals := parseSetByEqual(tc.set)
+		names, vals, err := parseSetByEqual(tc.set)
+		if tc.err != "" {
+			assert.EqualError(t, err, tc.err)
+			continue
+		}
+		assert.NoError(t, err)
 		if !reflect.DeepEqual(names, tc.expectNames) || !reflect.DeepEqual(vals, tc.expectVals) {
 			t.Errorf("Failed for input %v. Expected (%v,%v),got(%v,%v)", tc.set, tc.expectNames, tc.expectVals, names, vals)
 		}
@@ -594,8 +599,10 @@ func TestSetEdgeCoreConfigWithMultiIntValue(t *testing.T) {
 
 func TestParseSetPassword(t *testing.T) {
 	const (
-		field  = "modules.eventBus.mqttPassword="
-		hidden = "modules.eventBus.mqttPassword: a double quote or brace inside the value takes in the text after it"
+		field    = "modules.eventBus.mqttPassword="
+		noField  = "item 2 does not start with a field of the config, a value with a comma must be in double quotes"
+		noEquals = "item 2 has no equals sign, a value with a comma must be in double quotes"
+		hidden   = "modules.eventBus.mqttPassword: a double quote or brace inside the value takes in the text after it"
 	)
 	cases := []struct {
 		name    string
@@ -610,6 +617,11 @@ func TestParseSetPassword(t *testing.T) {
 		{"unclosed brace in the last field", "modules.edgeHub.heartbeat=7," + field + `{ab`, `{ab`, ""},
 		{"only a double quote", "modules.edgeHub.heartbeat=7," + field + `"`, `"`, ""},
 		{"only a single quote", field + `',modules.edgeHub.heartbeat=7`, `'`, ""},
+		{"comma", field + `s3c,r3t,modules.edgeHub.heartbeat=7`, "", noEquals},
+		{"comma in single quotes", field + `'s3c,r3t',modules.edgeHub.heartbeat=7`, "", noEquals},
+		{"equals sign after the comma", field + `abc,s3cr3t=x,modules.edgeHub.heartbeat=7`, "", noField},
+		{"equals sign after the comma, upper case", field + `abc,S3cr3t.a=x,modules.edgeHub.heartbeat=7`, "", noField},
+		{"equals sign and quote after the comma", field + `abc,s3cr3t="x,y=z"w`, "", noField},
 		{"unclosed quote", field + `s3cr3t"b,modules.edgeHub.heartbeat=7`, "", hidden},
 		{"quotes in two fields", field + `s3cr3t"b,modules.eventBus.mqttUsername=c"d`, "", hidden},
 		{"unclosed brace", field + `s3cr3t{b,modules.edgeHub.heartbeat=7`, "", hidden},
