@@ -102,8 +102,9 @@ func NewIptablesManager(config *cloudcoreConfig.KubeAPIConfig, streamPort int) *
 		kubeClient = kubernetes.NewForConfigOrDie(kubeConfig)
 	}
 
-	// informer factory
-	k8sInformerFactory := k8sinformer.NewSharedInformerFactory(kubeClient, 0)
+	// The tunnelport ConfigMap and the cloudcore pods are in the system namespace: do not cache the whole cluster
+	k8sInformerFactory := k8sinformer.NewSharedInformerFactoryWithOptions(kubeClient, 0,
+		k8sinformer.WithNamespace(constants.SystemNamespace))
 	configMapsInformer := k8sInformerFactory.Core().V1().ConfigMaps()
 
 	// lister
