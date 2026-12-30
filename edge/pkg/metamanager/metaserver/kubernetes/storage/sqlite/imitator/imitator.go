@@ -303,19 +303,48 @@ func (s *imitator) deleteKeyUID(key, uid string) (removed, kept bool, err error)
 
 // TODO: filter out insert or update req that the obj's rev is smaller than the stored
 func (s *imitator) InsertOrUpdateObj(_ context.Context, obj runtime.Object) error {
+	contents, err := s.insertOrUpdateObj(obj, nil)
+	triggerDeleted(contents)
+	return err
+}
+
+// StoreNewer stores obj, which the cloud sent in the answer to a request, and tells the watches,
+// unless the row already holds this version or a newer one. The cloud may take the answer for the
+// delivery of that version, and then sends no event for it.
+func (s *imitator) StoreNewer(obj runtime.Object) error {
+	var watches watchhook.Watches
+	contents, err := s.insertOrUpdateObj(obj, &watches)
+	if len(contents) == 0 && len(watches) == 0 {
+		return err
+	}
+	// A copy, because the caller goes on to use obj.
+	added := obj.DeepCopyObject()
+	// Not in this goroutine: this waits for clients that are slow to read their watch, and one of
+	// them may be the caller. A watch drops an ADDED that comes after something newer.
+	go func() {
+		triggerDeleted(contents)
+		watches.Added(added)
+	}()
+	return err
+}
+
+// insertOrUpdateObj stores obj and returns the objects removed with the namespace it replaces.
+// With newer it leaves a row that holds the same version or a newer one, and else sets newer to
+// the watches to tell: one opened later reads the row, or finds it deleted.
+func (s *imitator) insertOrUpdateObj(obj runtime.Object, newer *watchhook.Watches) ([]runtime.Object, error) {
 	key, err := metaserver.KeyFuncObj(obj)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	gvr, ns, name := metaserver.ParseKey(key)
 	unstr, isUnstr := obj.(*unstructured.Unstructured)
 	if !isUnstr {
-		return fmt.Errorf("obj is not unstructured type")
+		return nil, fmt.Errorf("obj is not unstructured type")
 	}
 	buf := bytes.NewBuffer(nil)
 	err = s.codec.Encode(unstr, buf)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	objRv, err := s.versioner.ObjectResourceVersion(obj)
 	m := v2.MetaV2{
@@ -326,15 +355,29 @@ func (s *imitator) InsertOrUpdateObj(_ context.Context, obj runtime.Object) erro
 		ResourceVersion:      objRv,
 		Value:                buf.String(),
 	}
-	var contents []runtime.Object
-	err = func() error {
-		s.lock.Lock()
-		defer s.lock.Unlock()
-		contents = s.deleteRecreatedNamespaceContents(key, unstr)
-		return s.insertOrReplaceMetaV2Locked(m, objRv)
-	}()
-	triggerDeleted(contents)
-	return err
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if newer != nil && s.holdsVersion(key, objRv) {
+		return nil, nil
+	}
+	contents := s.deleteRecreatedNamespaceContents(key, unstr)
+	err = s.insertOrReplaceMetaV2Locked(m, objRv)
+	if newer != nil && err == nil {
+		*newer = watchhook.Current()
+	}
+	return contents, err
+}
+
+// holdsVersion reports whether the row under key has the resourceVersion rv or a newer one, also
+// of an object recreated since. The caller holds s.lock.
+func (s *imitator) holdsVersion(key string, rv uint64) bool {
+	var rows int
+	if err := dbm.DBAccess.Raw("SELECT count(*) FROM meta_v2 WHERE key = ? AND resourceversion >= ?",
+		key, rv).QueryRow(&rows); err != nil {
+		klog.Errorf("[imitator] read the version of %s: %v", key, err)
+		return false
+	}
+	return rows > 0
 }
 
 func (s *imitator) insertOrReplaceMetaV2(m v2.MetaV2, objRv uint64) error {

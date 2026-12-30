@@ -17,8 +17,10 @@ limitations under the License.
 package metamanager
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -31,6 +33,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/kubeedge/beehive/pkg/common"
@@ -38,10 +41,14 @@ import (
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/common/types"
+	connect "github.com/kubeedge/kubeedge/edge/pkg/common/cloudconnection"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/dbm"
 	commodule "github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 	metamanagerconfig "github.com/kubeedge/kubeedge/edge/pkg/metamanager/config"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao"
+	v2 "github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao/v2"
+	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/kubernetes/storage/sqlite/imitator"
+	"github.com/kubeedge/kubeedge/pkg/metaserver"
 )
 
 // metaModule is metamanager implementation of Module interface
@@ -81,7 +88,7 @@ func TestNameAndGroup(t *testing.T) {
 }
 
 func TestProcessRemoteReplies(t *testing.T) {
-	orm.RegisterModel(new(dao.Meta))
+	orm.RegisterModel(new(dao.Meta), new(v2.MetaV2))
 	dbm.InitDBConfig("sqlite3", "default", filepath.Join(t.TempDir(), "edgecore.db"))
 	const cloud = "testcloud"
 	for _, module := range []string{cloud, commodule.EdgedModuleName} {
@@ -105,11 +112,14 @@ func TestProcessRemoteReplies(t *testing.T) {
 		}
 	}()
 	sendModule, queryTimeout := metamanagerconfig.Config.ContextSendModule, metamanagerconfig.Config.RemoteQueryTimeout
+	sendGroup := metamanagerconfig.Config.ContextSendGroup
 	t.Cleanup(func() {
 		metamanagerconfig.Config.ContextSendModule, metamanagerconfig.Config.RemoteQueryTimeout = sendModule, queryTimeout
+		metamanagerconfig.Config.ContextSendGroup = sendGroup
 	})
+	metamanagerconfig.Config.ContextSendGroup = "testhub"
 	metamanagerconfig.Config.ContextSendModule = cloud
-	metamanagerconfig.Config.RemoteQueryTimeout = 2
+	metamanagerconfig.Config.RemoteQueryTimeout = 1
 	m := &metaManager{enable: true}
 
 	request := func(t *testing.T, resource, operation string, reply interface{}) model.Message {
@@ -209,6 +219,42 @@ func TestProcessRemoteReplies(t *testing.T) {
 		}
 	}
 
+	// cloudhub takes the reply for a delivery, so a watch gets this version from nowhere else.
+	t.Run("the reply reaches the watches", func(t *testing.T) {
+		const key = "/core/v1/configmaps/default/mounted"
+		configMap := func(rv string) map[string]interface{} {
+			return map[string]interface{}{"kind": "ConfigMap", "apiVersion": "v1", "metadata": map[string]interface{}{
+				"name": "mounted", "namespace": "default", "uid": "uid-1", "resourceVersion": rv}}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		events := imitator.DefaultV2Client.Watch(ctx, "/core/v1/configmaps/default", 100)
+		got := make(chan string, 10)
+		go func() {
+			for e := range events {
+				got <- string(e.Type) + " " + e.Object.(*unstructured.Unstructured).GetResourceVersion()
+			}
+		}()
+		for _, step := range []struct{ reply, stored, event string }{
+			{"5", "5", "ADDED 5"},
+			{"5", "5", ""}, // edged asks again and again
+			{"7", "7", "ADDED 7"},
+			{"6", "7", ""}, // from an informer that lags behind
+		} {
+			request(t, "default/configmap/mounted", model.QueryOperation, configMap(step.reply))
+			rows, err := v2.RawMetaByGVRNN(metaserver.ParseKey(key))
+			require.NoError(t, err)
+			require.Len(t, *rows, 1)
+			assert.Equal(t, step.stored, fmt.Sprint((*rows)[0].ResourceVersion))
+			event := ""
+			select {
+			case event = <-got:
+			case <-time.After(200 * time.Millisecond):
+			}
+			assert.Equal(t, step.event, event)
+		}
+	})
+
 	t.Run("cache write failure", func(t *testing.T) {
 		_, err := dbm.DBAccess.Raw("CREATE TRIGGER remote_write_failure BEFORE INSERT ON meta WHEN NEW.key = '" + pvResource + "' BEGIN SELECT RAISE(ABORT, 'write failed'); END").Exec()
 		require.NoError(t, err)
@@ -232,6 +278,105 @@ func TestProcessRemoteReplies(t *testing.T) {
 			assert.Equal(t, req.GetID(), resp.GetParentID())
 		case <-time.After(5 * time.Second):
 			t.Fatal("the caller got no reply")
+		}
+	})
+
+	t.Run("the replies stored before an upgrade", func(t *testing.T) {
+		secret := func(name, rv string) string {
+			return fmt.Sprintf(`{"kind":"Secret","apiVersion":"v1","metadata":{"name":%q,"namespace":"default","uid":"uid-%s","resourceVersion":%q}}`, name, name, rv)
+		}
+		rowsOf := func(name string) (got []string) {
+			rows, err := v2.RawMetaByGVRNN(metaserver.ParseKey("/core/v1/secrets/default/" + name))
+			require.NoError(t, err)
+			for _, r := range *rows {
+				got = append(got, fmt.Sprint(r.ResourceVersion))
+			}
+			return got
+		}
+		for name, value := range map[string]string{"hidden": secret("hidden", "5"), "deleted": secret("deleted", "5"),
+			"a-refused": secret("a-refused", "5"), "known": secret("known", "5"), "absent": `{"ErrStatus":{"code":404}}`} {
+			key := "default/secret/" + name
+			require.NoError(t, dao.InsertOrUpdate(&dao.Meta{Key: key, Type: model.ResourceTypeSecret, Value: value}))
+			t.Cleanup(func() { require.NoError(t, dao.DeleteMetaByKey(key)) })
+		}
+		known := new(unstructured.Unstructured)
+		require.NoError(t, json.Unmarshal([]byte(secret("known", "5")), &known.Object))
+		require.NoError(t, imitator.DefaultV2Client.StoreNewer(known))
+
+		// Last, because the requests above leave acknowledgements that nobody would read.
+		beehiveContext.AddModuleGroup(cloud, "testhub")
+		connected := connect.IsConnected()
+		connect.SetConnected(false)
+		t.Cleanup(func() { connect.SetConnected(connected) })
+		finished := make(chan struct{})
+		ask := func() {
+			m.askForEarlierReplies(beehiveContext.Done(), 20*time.Millisecond)
+			finished <- struct{}{}
+		}
+		go ask()
+		time.Sleep(100 * time.Millisecond)
+		assert.Empty(t, rowsOf("hidden"), "asked while offline")
+		connect.SetConnected(true)
+
+		acks := 0
+		asked := map[string]int{}
+		for running := true; running; {
+			req, err := beehiveContext.Receive(cloud)
+			require.NoError(t, err)
+			if req.GetOperation() != model.QueryOperation {
+				assert.Equal(t, OK, req.GetContent())
+				acks++
+			} else {
+				asked[strings.TrimPrefix(req.GetResource(), "default/secret/")]++
+				resp := model.NewMessage(req.GetID()).BuildRouter("edgecontroller", "resource", req.GetResource(), model.ResponseOperation)
+				switch {
+				case strings.HasSuffix(req.GetResource(), "/hidden"):
+					resp.FillBody([]byte(secret("hidden", "7")))
+				case strings.HasSuffix(req.GetResource(), "/deleted"):
+					resp.FillBody(apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, "deleted"))
+				}
+				for wait := 0; wait < 20 && resp.GetContent() != nil; wait++ {
+					beehiveContext.SendResp(*resp)
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+			// The third round ends with the acknowledgement for "deleted" or with "a-refused".
+			running = asked["a-refused"] < 3 || asked["deleted"] < 3 || acks < 4
+		}
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Fatal("it never gives up")
+		}
+		assert.Equal(t, map[string]int{"hidden": 1, "deleted": 3, "a-refused": 3}, asked)
+		assert.Equal(t, 4, acks)
+		assert.Equal(t, []string{"7"}, rowsOf("hidden"))
+		assert.Empty(t, rowsOf("deleted"))
+		metas, err := dao.QueryMeta("key", "default/secret/deleted")
+		require.NoError(t, err)
+		assert.Equal(t, []string{secret("deleted", "5")}, *metas, "edged lost its copy")
+
+		// A NotFound alone is asked about again too: cloudcore may have just started.
+		require.NoError(t, dao.DeleteMetaByKey("default/secret/a-refused"))
+		go ask()
+		for i := 0; i < 3; i++ {
+			req, err := beehiveContext.Receive(cloud)
+			require.NoError(t, err)
+			assert.Equal(t, "default/secret/deleted", req.GetResource())
+			resp := model.NewMessage(req.GetID()).BuildRouter("edgecontroller", "resource", req.GetResource(), model.ResponseOperation).
+				FillBody(apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, "deleted"))
+			for wait := 0; wait < 20; wait++ {
+				beehiveContext.SendResp(*resp)
+				time.Sleep(5 * time.Millisecond)
+			}
+			ack, err := beehiveContext.Receive(cloud)
+			require.NoError(t, err)
+			assert.Equal(t, OK, ack.GetContent())
+		}
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Fatal("it never gives up")
 		}
 	})
 }

@@ -66,11 +66,18 @@ type watchChan struct {
 	cancel            context.CancelFunc
 	incomingEventChan chan *watch.Event
 	// added is map show an obj whether it has been added to watch chan befor
-	added      map[string]bool
+	added map[string]bool
+	// seen holds the last version of each object that came, by key, selected or not.
+	seen       map[string]seenVersion
 	resultChan chan watch.Event
 	errChan    chan error
 	// replayed holds the objects sync read, by key, until the queued events are sent.
 	replayed map[string]runtime.Object
+}
+
+type seenVersion struct {
+	uid             types.UID
+	resourceVersion uint64
 }
 
 func newWatcher(client imitator.Client, codec runtime.Codec) *watcher {
@@ -118,6 +125,7 @@ func (w *watcher) createWatchChan(ctx context.Context, key string, rev int64, re
 		resultChan:        make(chan watch.Event, outgoingBufSize),
 		errChan:           make(chan error, 1),
 		added:             make(map[string]bool),
+		seen:              make(map[string]seenVersion),
 		replayed:          make(map[string]runtime.Object),
 	}
 	if pred.Empty() {
@@ -288,17 +296,17 @@ func queueUntil(done <-chan error, events <-chan watch.Event) ([]watch.Event, er
 	}
 }
 
-// newerThanReplayed returns the last event of each object in queued, without those the replayed
-// objects already include. Sent after them, such an event would take the client back: to an
-// older object, to a deleted one, or to none when the object was recreated. An object recreated
-// under its name is another one, so the DELETED of the old one stays.
+// newerThanReplayed returns queued without the events of an object before its DELETED, and without
+// those the replayed objects already include. Sent after them, such an event would take the client
+// back: to an older object, to a deleted one, or to none when the object was recreated. An object
+// recreated under its name is another one, so the DELETED of the old one stays.
 func (wc *watchChan) newerThanReplayed(queued []watch.Event) []watch.Event {
 	type object struct {
 		key string
 		uid types.UID
 	}
 	objects := make([]object, len(queued))
-	last := make(map[object]int, len(queued))
+	deleted := make(map[object]int)
 	for i, e := range queued {
 		key, err := metaserver.KeyFuncObj(e.Object)
 		if err != nil {
@@ -309,11 +317,13 @@ func (wc *watchChan) newerThanReplayed(queued []watch.Event) []watch.Event {
 			continue
 		}
 		objects[i] = object{key, accessor.GetUID()}
-		last[objects[i]] = i
+		if e.Type == watch.Deleted {
+			deleted[objects[i]] = i
+		}
 	}
 	var newer []watch.Event
 	for i, e := range queued {
-		if o := objects[i]; o.key == "" || last[o] != i {
+		if o := objects[i]; o.key == "" || i < deleted[o] {
 			continue
 		} else if row, ok := wc.replayed[o.key]; ok && wc.includes(row, e) {
 			continue
@@ -343,6 +353,35 @@ func (wc *watchChan) includes(row runtime.Object, e watch.Event) bool {
 	return rv <= rowRV
 }
 
+// outdated reports whether e would take the client back to an older object, or to a deleted one,
+// and else remembers e's version. Versions of the same key only grow, also when the object is
+// recreated. A MODIFIED with the version seen last goes out: a node can change its own objects, and
+// the cloud can take an object from the node and send it again. An ADDED with it brings nothing.
+func (wc *watchChan) outdated(key string, e *watch.Event) bool {
+	obj, err := meta.Accessor(e.Object)
+	if err != nil {
+		return false
+	}
+	rv, err := imitator.Versioner.ParseResourceVersion(obj.GetResourceVersion())
+	if err != nil {
+		return false
+	}
+	seen, known := wc.seen[key]
+	older := rv < seen.resourceVersion
+	switch {
+	case e.Type == watch.Deleted && older && obj.GetUID() != seen.uid:
+		// The object has been recreated. The client must not lose the new one, if it has it.
+		return wc.added[key]
+	case e.Type == watch.Deleted:
+		wc.seen[key] = seenVersion{obj.GetUID(), max(rv, seen.resourceVersion)}
+		return false
+	case older, known && e.Type == watch.Added && rv == seen.resourceVersion:
+		return true
+	}
+	wc.seen[key] = seenVersion{obj.GetUID(), rv}
+	return false
+}
+
 // processEvent processes events from etcd watcher and sends results to resultChan.
 func (wc *watchChan) processEvent(wg *sync.WaitGroup) {
 	defer wg.Done()
@@ -356,6 +395,11 @@ func (wc *watchChan) processEvent(wg *sync.WaitGroup) {
 				klog.Errorf("failed to get key from obj:%v", err)
 				continue
 			}
+			seenUID := wc.seen[key].uid
+			if wc.outdated(key, e) {
+				klog.V(4).Infof("[apiservelite-watchChan]drop %s of %s, older than the last one", e.Type, key)
+				continue
+			}
 			hasBeenAdded := wc.added[key]
 			matched := wc.filter(e.Object) //drop if not matched
 			switch {
@@ -363,6 +407,12 @@ func (wc *watchChan) processEvent(wg *sync.WaitGroup) {
 				// stop to watch this obj because it's field or label are no longer meet the internalPred
 				res = &watch.Event{
 					Type:   watch.Deleted,
+					Object: e.Object,
+				}
+			case hasBeenAdded && matched && res.Type == watch.Added && wc.seen[key].uid == seenUID:
+				// The client has an older version of this object.
+				res = &watch.Event{
+					Type:   watch.Modified,
 					Object: e.Object,
 				}
 			case hasBeenAdded && matched:

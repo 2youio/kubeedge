@@ -25,7 +25,8 @@ type Client interface {
 	// This set of functions is for metamanager
 	// Inject the msg to the backend storage
 	Inject(msg model.Message)
-	InsertOrUpdateObj(ctx context.Context, obj runtime.Object) error
+	// StoreNewer stores an object from the answer to a request, unless its row is as new
+	StoreNewer(obj runtime.Object) error
 	// DeleteGone removes the row of a stored object that the cloud says is gone
 	DeleteGone(obj runtime.Object)
 	InsertOrUpdatePassThroughObj(ctx context.Context, obj []byte, key string) error

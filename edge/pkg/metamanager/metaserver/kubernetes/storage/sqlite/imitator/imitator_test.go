@@ -752,3 +752,73 @@ func TestDeleteGoneNamespaceRemovesContents(t *testing.T) {
 		t.Errorf("meta_v2 holds %v, want %v", keys, want)
 	}
 }
+
+// An object that comes with an answer to a request, not with a watch event.
+func TestStoreNewer(t *testing.T) {
+	configMap := func(uid, rv string) *unstructured.Unstructured {
+		return testObj("v1", "ConfigMap", "default", "cm", uid, rv)
+	}
+	tests := []struct {
+		name   string
+		row    *unstructured.Unstructured
+		obj    *unstructured.Unstructured
+		stored string
+		event  bool
+	}{
+		{"no row", nil, configMap("a", "10"), "10", true},
+		{"older row", configMap("a", "10"), configMap("a", "12"), "12", true},
+		{"same version", configMap("a", "10"), configMap("a", "10"), "10", false},
+		{"newer row", configMap("a", "12"), configMap("a", "10"), "12", false},
+		{"older object's row", configMap("a", "10"), configMap("b", "12"), "12", true},
+		{"recreated object's row", configMap("b", "12"), configMap("a", "10"), "12", false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := newTestImitator(t)
+			if test.row != nil {
+				storeObj(t, s, test.row)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ch := s.Watch(ctx, "/core/v1/configmaps/default", 100)
+
+			go func() {
+				if err := s.StoreNewer(test.obj); err != nil {
+					t.Error(err)
+				}
+			}()
+			if _, ok := nextEvent(ch); ok != test.event {
+				t.Errorf("watch got an event: %v, want %v", ok, test.event)
+			}
+			resp, err := s.Get(ctx, "/core/v1/configmaps/default/cm")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprint((*resp.Kvs)[0].ResourceVersion); got != test.stored {
+				t.Errorf("stored resourceVersion %s, want %s", got, test.stored)
+			}
+		})
+	}
+}
+
+// A client that does not read its watch, because it waits for the answer to a GET, must get it.
+func TestStoreNewerDoesNotWaitForWatches(t *testing.T) {
+	s := newTestImitator(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := s.Watch(ctx, "/core/v1/configmaps/default", 100)
+
+	done := make(chan error, 1)
+	go func() { done <- s.StoreNewer(testObj("v1", "ConfigMap", "default", "cm", "a", "10")) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("StoreNewer waits for a client to read its watch")
+	}
+	if _, ok := nextEvent(ch); !ok {
+		t.Error("the watch got no event")
+	}
+}

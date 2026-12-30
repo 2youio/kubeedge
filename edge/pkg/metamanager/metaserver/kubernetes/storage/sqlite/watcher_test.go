@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -134,12 +135,14 @@ func TestWatchReplayErrorReleasesEvents(t *testing.T) {
 
 // A client that does not read the replayed objects must not block the events of the others.
 func TestWatchSlowClientDoesNotBlockDuringReplay(t *testing.T) {
-	value, err := json.Marshal(testPod("10").Object)
-	if err != nil {
-		t.Fatal(err)
-	}
 	rows := make([]v2.MetaV2, 2*(incomingBufSize+outgoingBufSize))
 	for i := range rows {
+		pod := testPod("10")
+		pod.SetName(fmt.Sprintf("web-%d", i))
+		value, err := json.Marshal(pod.Object)
+		if err != nil {
+			t.Fatal(err)
+		}
 		rows[i].Value = string(value)
 	}
 	client := fakeclient.Client{
@@ -287,6 +290,8 @@ func TestWatchEventsDuringReplay(t *testing.T) {
 		{"recreated and deleted again after the read", []*unstructured.Unstructured{pod("12")},
 			[]watch.Event{event(watch.Deleted, pod("13")), event(watch.Added, recreated), event(watch.Deleted, recreated)},
 			[]string{"ADDED 12", "DELETED 13", "DELETED 14"}},
+		{"an existing object, then an older version of it", nil,
+			[]watch.Event{event(watch.Added, pod("7")), event(watch.Modified, pod("5"))}, []string{"ADDED 7"}},
 		{"recreated after the read", []*unstructured.Unstructured{pod("12")},
 			[]watch.Event{event(watch.Deleted, pod("13")), event(watch.Added, recreated)},
 			[]string{"ADDED 12", "DELETED 13", "ADDED 14"}},
@@ -300,19 +305,90 @@ func TestWatchEventsDuringReplay(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			w := testWatch(t, test.rows, test.during...)
-			var got []string
-			for {
-				select {
-				case e := <-w.ResultChan():
-					got = append(got, string(e.Type)+" "+e.Object.(*unstructured.Unstructured).GetResourceVersion())
-					continue
-				case <-time.After(200 * time.Millisecond):
-				}
-				break
-			}
+			got := receive(w, -1)
 			if !reflect.DeepEqual(got, test.want) {
 				t.Errorf("got %v, want %v", got, test.want)
 			}
 		})
 	}
+}
+
+// Events that come after the rows were read, one by one. The store's revision is 10, from
+// another object, so a lower one only says that the pod is older than that object.
+func TestWatchEventsAfterReplay(t *testing.T) {
+	pod := func(rv string) *unstructured.Unstructured { return podWithUID(rv, "old") }
+	unselectedNew := podWithUID("14", "new")
+	unselectedNew.SetLabels(map[string]string{"app": "other"})
+	unselected := podWithUID("8", "old")
+	unselected.SetLabels(map[string]string{"app": "other"})
+	event := func(eventType watch.EventType, obj *unstructured.Unstructured) watch.Event {
+		return watch.Event{Type: eventType, Object: obj}
+	}
+	tests := []struct {
+		name   string
+		rows   []*unstructured.Unstructured
+		events []watch.Event
+		want   []string
+	}{
+		{"an existing object arrives late", nil,
+			[]watch.Event{event(watch.Added, pod("5"))}, []string{"ADDED 5"}},
+		{"a change below the store's revision", []*unstructured.Unstructured{pod("5")},
+			[]watch.Event{event(watch.Modified, pod("7"))}, []string{"ADDED 5", "MODIFIED 7"}},
+		{"older than the row", []*unstructured.Unstructured{pod("7")},
+			[]watch.Event{event(watch.Modified, pod("5"))}, []string{"ADDED 7"}},
+		{"older than the last event", nil,
+			[]watch.Event{event(watch.Added, pod("7")), event(watch.Modified, pod("5"))}, []string{"ADDED 7"}},
+		{"older than the last event, which was not selected", nil,
+			[]watch.Event{event(watch.Modified, unselected), event(watch.Modified, pod("7"))}, nil},
+		{"changed on the node, with the same resourceVersion", []*unstructured.Unstructured{pod("7")},
+			[]watch.Event{event(watch.Modified, pod("7"))}, []string{"ADDED 7", "MODIFIED 7"}},
+		{"the version it has, once more", []*unstructured.Unstructured{pod("7")},
+			[]watch.Event{event(watch.Added, pod("7"))}, []string{"ADDED 7"}},
+		{"sent as ADDED, but the client has an older one", []*unstructured.Unstructured{pod("7")},
+			[]watch.Event{event(watch.Added, pod("8"))}, []string{"ADDED 7", "MODIFIED 8"}},
+		{"a deleted object comes back", []*unstructured.Unstructured{pod("7")},
+			[]watch.Event{event(watch.Deleted, pod("12")), event(watch.Added, pod("7")), event(watch.Added, pod("12"))},
+			[]string{"ADDED 7", "DELETED 12"}},
+		{"recreated after the delete", []*unstructured.Unstructured{pod("7")},
+			[]watch.Event{event(watch.Deleted, pod("12")), event(watch.Added, podWithUID("13", "new"))},
+			[]string{"ADDED 7", "DELETED 12", "ADDED 13"}},
+		{"the old object's DELETED after the recreated one", []*unstructured.Unstructured{pod("7")},
+			[]watch.Event{event(watch.Added, podWithUID("14", "new")), event(watch.Deleted, pod("13")), event(watch.Modified, podWithUID("15", "new"))},
+			[]string{"ADDED 7", "ADDED 14", "MODIFIED 15"}},
+		{"the old object's DELETED after the recreated one, not selected", []*unstructured.Unstructured{pod("7")},
+			[]watch.Event{event(watch.Added, unselectedNew), event(watch.Deleted, pod("13"))},
+			[]string{"ADDED 7", "DELETED 14", "DELETED 13"}},
+		{"taken from the node and added back", []*unstructured.Unstructured{pod("7")},
+			[]watch.Event{event(watch.Deleted, pod("12")), event(watch.Modified, pod("12"))},
+			[]string{"ADDED 7", "DELETED 12", "ADDED 12"}},
+		{"without a resourceVersion", nil,
+			[]watch.Event{event(watch.Modified, pod(""))}, nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			w := testWatch(t, test.rows)
+			got := receive(w, -1)
+			for _, e := range test.events {
+				watchhook.Trigger(e, true)
+			}
+			got = append(got, receive(w, -1)...)
+			if !reflect.DeepEqual(got, test.want) {
+				t.Errorf("got %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+// receive returns the next n events of w, or with n < 0 all that come.
+func receive(w watch.Interface, n int) []string {
+	var got []string
+	for len(got) != n {
+		select {
+		case e := <-w.ResultChan():
+			got = append(got, string(e.Type)+" "+e.Object.(*unstructured.Unstructured).GetResourceVersion())
+		case <-time.After(200 * time.Millisecond):
+			return got
+		}
+	}
+	return got
 }

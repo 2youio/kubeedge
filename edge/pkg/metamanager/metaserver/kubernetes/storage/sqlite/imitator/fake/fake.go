@@ -13,7 +13,7 @@ import (
 // Client fake
 type Client struct {
 	InjectF                       func(msg model.Message)
-	InsertOrUpdateObjF            func(ctx context.Context, obj runtime.Object) error
+	StoreNewerF                   func(obj runtime.Object) error
 	DeleteGoneF                   func(obj runtime.Object)
 	InsertOrUpdatePassThroughObjF func(ctx context.Context, obj []byte, key string) error
 	GetPassThroughObjF            func(ctx context.Context, key string) ([]byte, error)
@@ -29,9 +29,9 @@ func (c Client) Inject(msg model.Message) {
 	c.InjectF(msg)
 }
 
-// InsertOrUpdateObj fake
-func (c Client) InsertOrUpdateObj(ctx context.Context, obj runtime.Object) error {
-	return c.InsertOrUpdateObjF(ctx, obj)
+// StoreNewer fake
+func (c Client) StoreNewer(obj runtime.Object) error {
+	return c.StoreNewerF(obj)
 }
 
 // DeleteGone fake

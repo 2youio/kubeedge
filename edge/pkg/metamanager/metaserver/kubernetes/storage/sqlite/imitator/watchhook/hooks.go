@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/storage"
@@ -65,7 +66,9 @@ func DeletesSeen(gvr schema.GroupVersionResource, namespace string) uint64 {
 }
 
 // Trigger trigger the corresponding hook to serve watch based on the event passed in.
-// checkRV false delivers e also to watches opened after its resourceVersion.
+// checkRV false delivers a DELETED also to watches opened after its resourceVersion. An ADDED or
+// a MODIFIED goes to them all the same: its object can be older than the last one stored, but
+// new to the watch, which drops what it has seen (KEDEV-1281).
 func Trigger(e watch.Event, checkRV bool) {
 	key, err := metaserver.KeyFuncObj(e.Object)
 	if err != nil {
@@ -76,15 +79,38 @@ func Trigger(e watch.Event, checkRV bool) {
 	if e.Type == watch.Deleted {
 		countDelete(gvr, ns)
 	}
-	// Copy the hooks, because Do must not run under hooksLock: Stop takes the hook's
-	// lock and then hooksLock.
+	Current().trigger(e, gvr, ns, name, checkRV)
+}
+
+// Watches are those open at one moment, for an event that is sent later.
+type Watches []*WatchHook
+
+// Current returns the watches open now.
+func Current() Watches {
+	// A copy, because Do must not run under hooksLock: Stop takes the hook's lock and then
+	// hooksLock.
 	hooksLock.Lock()
-	snapshot := make([]*WatchHook, 0, len(hooks))
+	defer hooksLock.Unlock()
+	watches := make(Watches, 0, len(hooks))
 	for _, hook := range hooks {
-		snapshot = append(snapshot, hook)
+		watches = append(watches, hook)
 	}
-	hooksLock.Unlock()
-	for _, hook := range snapshot {
+	return watches
+}
+
+// Added sends obj as an ADDED to those of w that match it, as Trigger does.
+func (w Watches) Added(obj runtime.Object) {
+	key, err := metaserver.KeyFuncObj(obj)
+	if err != nil {
+		klog.Errorf("failed to get key, %v", err)
+		return
+	}
+	gvr, ns, name := metaserver.ParseKey(key)
+	w.trigger(watch.Event{Type: watch.Added, Object: obj}, gvr, ns, name, true)
+}
+
+func (w Watches) trigger(e watch.Event, gvr schema.GroupVersionResource, ns, name string, checkRV bool) {
+	for _, hook := range w {
 		compGVR, compNS, compName, compRev := true, true, true, true
 		if !hook.GetGVR().Empty() {
 			compGVR = hook.GetGVR() == gvr
@@ -106,10 +132,14 @@ func Trigger(e watch.Event, checkRV bool) {
 				klog.Errorf("failed to parse resource version, %v", err)
 				return
 			}
-			compRev = hook.GetResourceVersion() < rev
+			if e.Type == watch.Deleted {
+				compRev = hook.GetResourceVersion() < rev
+			} else {
+				compRev = rev != 0
+			}
 		}
 		if compGVR && compNS && compName && compRev {
-			err = hook.Do(e)
+			err := hook.Do(e)
 			if err != nil {
 				klog.Errorf("failed to operate event, %v", err)
 				return

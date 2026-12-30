@@ -80,8 +80,8 @@ func TestSubresourceRequests(t *testing.T) {
 					storeUsed = true
 					return imitator.Resp{Kvs: &[]v2.MetaV2{{Value: storedDeployment}}}, nil
 				},
-				InsertOrUpdateObjF: func(context.Context, runtime.Object) error { storeUsed = true; return nil },
-				DeleteGoneF:        func(runtime.Object) { storeUsed = true },
+				StoreNewerF: func(runtime.Object) error { storeUsed = true; return nil },
+				DeleteGoneF: func(runtime.Object) { storeUsed = true },
 			}
 			patches := gomonkey.NewPatches()
 			defer patches.Reset()

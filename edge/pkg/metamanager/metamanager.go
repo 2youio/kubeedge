@@ -1,6 +1,8 @@
 package metamanager
 
 import (
+	"time"
+
 	"github.com/beego/beego/v2/client/orm"
 	"k8s.io/klog/v2"
 
@@ -75,6 +77,7 @@ func (m *metaManager) Start() {
 	if metaserverconfig.Config.Enable {
 		imitator.StorageInit()
 		go metaserver.NewMetaServer().Start(beehiveContext.Done())
+		go m.askForEarlierReplies(beehiveContext.Done(), time.Minute)
 	}
 
 	go client.RunExpiredTokenGC(beehiveContext.Done(), 0)

@@ -61,8 +61,8 @@ func (g *goneTest) setUp(t *testing.T) (*REST, context.Context) {
 			}
 			return imitator.Resp{Kvs: &[]v2.MetaV2{{Value: string(value)}}}, nil
 		},
-		InsertOrUpdateObjF: func(context.Context, runtime.Object) error { return nil },
-		DeleteGoneF:        func(obj runtime.Object) { g.removed = append(g.removed, obj) },
+		StoreNewerF: func(runtime.Object) error { return nil },
+		DeleteGoneF: func(obj runtime.Object) { g.removed = append(g.removed, obj) },
 	}
 	patches := gomonkey.NewPatches()
 	t.Cleanup(patches.Reset)
