@@ -19,6 +19,7 @@ package cloudconnection
 import (
 	"errors"
 	"sync"
+	"time"
 )
 
 // constants for cloud connection
@@ -32,6 +33,9 @@ var (
 	// successfully established between edge and cloud
 	isCloudConnected = false
 
+	// connectedSince is when the present connection, or else the last one, was established
+	connectedSince time.Time
+
 	lock sync.RWMutex
 
 	// ErrConnectionLost is sentinel err to indicate connection is lost between EdgeCore and CloudCore
@@ -44,7 +48,17 @@ var (
 func SetConnected(isConnected bool) {
 	lock.Lock()
 	defer lock.Unlock()
+	if isConnected && !isCloudConnected {
+		connectedSince = time.Now()
+	}
 	isCloudConnected = isConnected
+}
+
+// ConnectedSince returns when the present connection, or else the last one, was established
+func ConnectedSince() time.Time {
+	lock.RLock()
+	defer lock.RUnlock()
+	return connectedSince
 }
 
 // IsConnected return isCloudConnected

@@ -187,7 +187,7 @@ func TestApplyWithRejectedStatus(t *testing.T) {
 	app.Status = metaserver.Rejected
 	app.Error = *createStatusError("rejected")
 
-	err = agent.Apply(app)
+	err = agent.Apply(context.Background(), app)
 
 	if err == nil {
 		t.Error("Expected error but got nil")
@@ -215,7 +215,7 @@ func TestApplyWithFailedStatus(t *testing.T) {
 	app.Status = metaserver.Failed
 	app.Reason = failedReason
 
-	err = agent.Apply(app)
+	err = agent.Apply(context.Background(), app)
 
 	if err == nil {
 		t.Errorf("Expected error but got nil")
@@ -237,7 +237,7 @@ func TestApplyWithApprovedStatus(t *testing.T) {
 	}
 	app.Status = metaserver.Approved
 
-	err = agent.Apply(app)
+	err = agent.Apply(context.Background(), app)
 
 	if err != nil {
 		t.Errorf("Expected no error but got %v", err)
@@ -264,7 +264,7 @@ func TestDoApplyWithSendSyncError(t *testing.T) {
 		})
 	defer sendSyncPatch.Reset()
 
-	a.doApply(app)
+	a.doApply(context.Background(), app)
 
 	if app.Status != metaserver.Failed {
 		t.Errorf("Expected status Failed but got %v", app.Status)
@@ -324,7 +324,7 @@ func TestListWatchApplicationsDuringApply(t *testing.T) {
 				t.Errorf("Unexpected error generating application: %v", err)
 				return
 			}
-			if err := a.Apply(app); err != nil {
+			if err := a.Apply(context.Background(), app); err != nil {
 				t.Errorf("Unexpected error applying application: %v", err)
 			}
 			app.Close()
@@ -509,7 +509,7 @@ func TestAgentApplicationLifecycle(t *testing.T) {
 				app.Reason = failedReason
 			}
 
-			err = a.Apply(app)
+			err = a.Apply(context.Background(), app)
 
 			if tc.expectedError {
 				if err == nil {
@@ -543,7 +543,7 @@ func TestDoApplyWithMsgProcessingError(t *testing.T) {
 		})
 	defer sendSyncPatch.Reset()
 
-	a.doApply(app)
+	a.doApply(context.Background(), app)
 
 	if app.Status != metaserver.Failed {
 		t.Errorf("Expected Failed status, got %v", app.Status)
@@ -646,7 +646,7 @@ func TestAgentConcurrentOperations(t *testing.T) {
 			continue
 		}
 
-		err = a.Apply(app)
+		err = a.Apply(context.Background(), app)
 		if err != nil {
 			t.Errorf("Unexpected error applying application: %v", err)
 		}
@@ -730,7 +730,7 @@ func TestConcurrentGetsAreNotShared(t *testing.T) {
 			return ""
 		}
 		defer app.Close()
-		if err := a.Apply(app); err != nil {
+		if err := a.Apply(context.Background(), app); err != nil {
 			t.Errorf("Unexpected error applying application: %v", err)
 		}
 		return string(app.RespBody)
@@ -787,7 +787,7 @@ func TestConcurrentWatchesShareOneRequest(t *testing.T) {
 		}
 
 		failed := generate()
-		if err := a.Apply(failed); err == nil {
+		if err := a.Apply(context.Background(), failed); err == nil {
 			t.Fatal("Expected the first watch to fail")
 		}
 		failed.Close()
@@ -795,7 +795,7 @@ func TestConcurrentWatchesShareOneRequest(t *testing.T) {
 		results := make(chan error, watches)
 		for i := 0; i < watches; i++ {
 			app := generate()
-			go func() { results <- a.Apply(app) }()
+			go func() { results <- a.Apply(context.Background(), app) }()
 		}
 		for i := 0; i < watches; i++ {
 			select {

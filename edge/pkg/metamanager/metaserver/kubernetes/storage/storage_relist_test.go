@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/endpoints/request"
@@ -35,18 +37,28 @@ type relistTest struct {
 	*REST
 	t         *testing.T
 	ctx       context.Context
-	connected bool
-	listFails bool
-	listRV    string
-	next      string // the continue token of the list
-	items     atomic.Value
-	rows      []v2.MetaV2
-	lists     atomic.Int32
+	connected atomic.Bool
+	tooNew    string // lists from this resourceVersion fail, as in an apiserver that is behind it
+	endless   atomic.Bool
+	listFails atomic.Bool
+	// watchFails makes the cloud not answer watches, rejectLists makes it refuse lists.
+	watchFails  bool
+	rejectLists bool
+	overloaded  bool // lists fail with a 429
+	// open counts the open watches; unread is set if a list from the cloud found one.
+	open   atomic.Int32
+	unread atomic.Bool
+	listRV string
+	next   string // the continue token of the list
+	items  atomic.Value
+	rows   []v2.MetaV2
+	lists  atomic.Int32
 }
 
 // newRelistTest uses its own resource, because the deletes watchhook remembers outlive a test.
 func newRelistTest(t *testing.T, resource string) *relistTest {
-	r := &relistTest{t: t, connected: true, listRV: "100"}
+	r := &relistTest{t: t, listRV: "100"}
+	r.connected.Store(true)
 	r.items.Store("[]")
 	fake := fakeclient.Client{
 		GetRevisionF: func() uint64 { return 50 },
@@ -55,8 +67,10 @@ func newRelistTest(t *testing.T, resource string) *relistTest {
 		},
 		WatchF: func(ctx context.Context, _ string, _ uint64) <-chan watch.Event {
 			ch := make(chan watch.Event)
+			r.open.Add(1)
 			go func() {
 				<-ctx.Done()
+				r.open.Add(-1)
 				close(ch)
 			}()
 			return ch
@@ -64,7 +78,12 @@ func newRelistTest(t *testing.T, resource string) *relistTest {
 	}
 	patches := gomonkey.NewPatches()
 	t.Cleanup(patches.Reset)
-	patches.ApplyFunc(connect.IsConnected, func() bool { return r.connected }).
+	t.Cleanup(func() {
+		if r.endless.Load() {
+			t.Error("a list was sent with watch=true: the API server answers it with a stream, and cloudcore reads that to its end")
+		}
+	})
+	patches.ApplyFunc(connect.IsConnected, func() bool { return r.connected.Load() }).
 		ApplyFunc(beehiveContext.SendSync, func(_ string, msg model.Message, _ time.Duration) (model.Message, error) {
 			app, err := metaserver.MsgToApplication(msg)
 			if err != nil {
@@ -72,9 +91,36 @@ func newRelistTest(t *testing.T, resource string) *relistTest {
 			}
 			if app.Verb == metaserver.List {
 				r.lists.Add(1)
+				if strings.Contains(string(app.Option), `"watch":true`) {
+					r.endless.Store(true)
+				}
+				// A stopped watch ends in the background.
+				for i := 0; i < 100 && r.open.Load() > 0; i++ {
+					time.Sleep(5 * time.Millisecond)
+				}
+				if r.open.Load() > 0 {
+					r.unread.Store(true)
+				}
 			}
-			if app.Verb == metaserver.List && r.listFails {
+			if app.Verb == metaserver.List && r.listFails.Load() || app.Verb == metaserver.Watch && r.watchFails {
 				return model.Message{}, fmt.Errorf("timeout")
+			}
+			if app.Verb == metaserver.List && r.tooNew != "" && strings.Contains(string(app.Option), `"resourceVersion":"`+r.tooNew+`"`) {
+				tooNew := apierrors.NewTimeoutError("Too large resource version", 1)
+				tooNew.ErrStatus.Details.Causes = []metav1.StatusCause{{Type: metav1.CauseTypeResourceVersionTooLarge}}
+				content, _ := json.Marshal(metaserver.Application{Status: metaserver.Rejected, Error: *tooNew})
+				return model.Message{Content: content}, nil
+			}
+			if app.Verb == metaserver.List && r.overloaded {
+				content, _ := json.Marshal(metaserver.Application{Status: metaserver.Rejected, Error: *apierrors.NewTooManyRequests("overloaded", 1)})
+				return model.Message{Content: content}, nil
+			}
+			if app.Verb == metaserver.List && r.rejectLists {
+				content, _ := json.Marshal(metaserver.Application{
+					Status: metaserver.Rejected,
+					Error:  *apierrors.NewForbidden(schema.GroupResource{Resource: "rows"}, "", fmt.Errorf("no")),
+				})
+				return model.Message{Content: content}, nil
 			}
 			content, _ := json.Marshal(metaserver.Application{
 				Status: metaserver.Approved,
@@ -158,11 +204,12 @@ func TestWatchReopenedMustRelist(t *testing.T) {
 // Without the cloud's list, the client would replace its objects with the local ones.
 func TestWatchReopenedWithoutCloud(t *testing.T) {
 	r := newRelistTest(t, "withoutcloud")
-	r.connected = false
+	r.connected.Store(false)
 	if r.expired("90") {
 		t.Error("told to list again offline")
 	}
-	r.connected, r.listFails = true, true
+	r.connected.Store(true)
+	r.listFails.Store(true)
 	if r.expired("90") {
 		t.Error("told to list again while the cloud does not answer lists")
 	}
@@ -194,7 +241,7 @@ func TestRelistIsPrepared(t *testing.T) {
 		t.Error("the watch after the prepared list was refused")
 	}
 
-	r.listFails = true
+	r.listFails.Store(true)
 	for _, rv := range []string{"", "0", "90", "95"} {
 		list(rv, 0, "100", "without the cloud, the local list was served")
 	}
@@ -206,9 +253,14 @@ func TestRelistIsPrepared(t *testing.T) {
 	obj.SetNamespace("default")
 	obj.SetName("a")
 	watchhook.Trigger(watch.Event{Type: watch.Deleted, Object: obj}, false)
-	list("90", 0, "50", "the prepared list may hold an object deleted since")
+	if _, err := r.List(r.ctx, &metainternalversion.ListOptions{ResourceVersion: "90"}); !apierrors.IsTimeout(err) {
+		t.Errorf("the prepared list may hold an object deleted since: got %v, want a timeout", err)
+	}
+	r.connected.Store(false)
+	list("90", 0, "50", "offline, the prepared list may hold an object deleted since")
+	r.connected.Store(true)
 
-	r.listFails = false
+	r.listFails.Store(false)
 	if !r.expired("90") {
 		t.Fatal("a reopened watch was accepted")
 	}
@@ -246,10 +298,10 @@ func TestWatchDeleteBetweenListAndWatch(t *testing.T) {
 		t.Error("refused after a new list")
 	}
 
-	r.listFails = true
+	r.listFails.Store(true)
 	rv = r.list()
 	deleted("default")
-	r.listFails = false
+	r.listFails.Store(false)
 	if !r.expired(rv) {
 		t.Error("the client was not told about an object deleted after a local list")
 	}
@@ -259,11 +311,11 @@ func TestWatchDeleteBetweenListAndWatch(t *testing.T) {
 func TestWatchOfflineUsesUpTheList(t *testing.T) {
 	r := newRelistTest(t, "usedup")
 	rv := r.list()
-	r.connected = false
+	r.connected.Store(false)
 	if r.expired(rv) {
 		t.Fatal("the watch after a list was refused")
 	}
-	r.connected = true
+	r.connected.Store(true)
 	if !r.expired(rv) {
 		t.Error("the reopened watch was accepted")
 	}

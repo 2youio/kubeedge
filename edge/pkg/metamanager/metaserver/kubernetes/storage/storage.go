@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"time"
@@ -45,7 +46,8 @@ import (
 type REST struct {
 	*genericregistry.Store
 	*agent.Agent
-	relists *relists
+	relists         *relists
+	localWatchTimes localWatchTimes
 }
 
 type responder struct{}
@@ -84,7 +86,7 @@ func NewREST() (*REST, error) {
 	store.Storage.Storage = sqlite.New()
 	store.Storage.Codec = unstructured.UnstructuredJSONScheme
 
-	return &REST{store, agent.DefaultAgent, newRelists()}, nil
+	return &REST{store, agent.DefaultAgent, newRelists(), defaultLocalWatchTimes}, nil
 }
 
 // decorateList set list's gvk if it's gvk is empty
@@ -112,7 +114,7 @@ func (r *REST) Get(ctx context.Context, _ string, options *metav1.GetOptions) (r
 			klog.Errorf("[metaserver/reststorage] failed to generate application: %v", err)
 			return nil, err
 		}
-		err = r.Agent.Apply(app)
+		err = r.Agent.Apply(ctx, app)
 		defer app.Close()
 		if err != nil {
 			klog.Errorf("[metaserver/reststorage] failed to get obj from cloud: %v", err)
@@ -180,7 +182,7 @@ func (r *REST) PassThrough(ctx context.Context, options *metav1.GetOptions) ([]b
 			klog.Errorf("[metaserver/passThrough] failed to generate application: %v", err)
 			return nil, err
 		}
-		err = r.Agent.Apply(app)
+		err = r.Agent.Apply(ctx, app)
 		defer app.Close()
 		if err != nil {
 			klog.Errorf("[metaserver/passThrough] failed to request from cloud: %v", err)
@@ -210,10 +212,12 @@ func (r *REST) List(ctx context.Context, options *metainternalversion.ListOption
 	info, _ := apirequest.RequestInfoFrom(ctx)
 	request := listRequestOf(ctx, options, options.ResourceVersion)
 	deletes := request.deletesSeen()
+	nextPage := false
 	if options.Continue != "" {
 		// The client may hold an object deleted since the first page.
 		request.resourceVersion = options.Continue
-		if first, ok := r.relists.takeServed(request); ok {
+		var first uint64
+		if first, nextPage = r.relists.takeServed(request); nextPage {
 			deletes = first
 		}
 	}
@@ -225,17 +229,25 @@ func (r *REST) List(ctx context.Context, options *metainternalversion.ListOption
 		p = r.relists.takePrepared(request, false)
 	}
 	if p == nil {
-		if l, err := r.listFromCloud(ctx, options); err == nil {
+		l, cloudErr := r.listFromCloud(ctx, options)
+		if cloudErr == nil {
 			list = l
-		} else if options.Continue == "" {
+		} else if options.Continue == "" && !refused(cloudErr) {
 			p = r.relists.takePrepared(request, true)
+		}
+		if cloudErr != nil && p == nil && !r.Agent.Offline() {
+			err := cloudError(cloudErr)
+			if nextPage && repeated(err) {
+				r.relists.addServed(request, deletes)
+			}
+			return nil, err
 		}
 	}
 	if p != nil {
 		list, deletes = p.list, p.deletes
 	}
 	if list == nil {
-		// If we list object from cloud failed, try to list the object from the local metaManager
+		// The node is offline: the local store is all there is.
 		list, err = r.Store.List(ctx, options)
 		if err != nil {
 			return nil, err
@@ -261,7 +273,7 @@ func (r *REST) listFromCloud(ctx context.Context, options *metainternalversion.L
 		klog.Errorf("[metaserver/reststorage] failed to generate application: %v", err)
 		return nil, err
 	}
-	err = r.Agent.Apply(app)
+	err = r.Agent.Apply(ctx, app)
 	defer app.Close()
 	if err != nil {
 		klog.Errorf("[metaserver/reststorage] failed to list obj from cloud: %v", err)
@@ -277,25 +289,86 @@ func (r *REST) listFromCloud(ctx context.Context, options *metainternalversion.L
 	return list, nil
 }
 
+// cloudError is what a list or a watch returns when the cloud did not serve it and the node is not
+// offline. The local store holds only the objects that reached this node, so it serves them only
+// offline (KEDEV-1247). A timeout with Retry-After makes client-go retry the request; the delay
+// varies, because cloudcore serves the requests of all nodes in turn and is slow already.
+func cloudError(err error) error {
+	if errors.HasStatusCause(err, metav1.CauseTypeResourceVersionTooLarge) {
+		// client-go then lists without a resourceVersion.
+		return withoutRetryAfter(err)
+	}
+	if seconds, ok := errors.SuggestsClientDelay(err); ok && seconds < 5 {
+		// This is the apiserver's, mostly 1s. cloudcore has repeated the list for about 10s already,
+		// and served no other node meanwhile. A reflector lists again with a growing delay.
+		return withoutRetryAfter(err)
+	}
+	if _, ok := err.(errors.APIStatus); ok {
+		return err
+	}
+	if _, ok := err.(agent.RejectedError); ok {
+		return errors.NewInternalError(err)
+	}
+	return errors.NewTimeoutError(fmt.Sprintf("no answer from the cloud: %v", err), 5+rand.Intn(11))
+}
+
+// withoutRetryAfter returns a copy of err, which is an API status with details, that client-go does
+// not answer by repeating the request.
+func withoutRetryAfter(err error) error {
+	status := err.(errors.APIStatus).Status()
+	details := *status.Details
+	details.RetryAfterSeconds = 0
+	status.Details = &details
+	return &errors.StatusError{ErrStatus: status}
+}
+
+// repeated reports whether client-go sends the same request again after err. After other errors it
+// lists from the start.
+func repeated(err error) bool {
+	seconds, ok := errors.SuggestsClientDelay(err)
+	return ok && seconds > 0
+}
+
+// refused reports whether err is the apiserver's no to the request, not a failure to serve it.
+func refused(err error) bool {
+	status, ok := err.(errors.APIStatus)
+	return ok && status.Status().Code < http.StatusInternalServerError
+}
+
 func (r *REST) Watch(ctx context.Context, options *metainternalversion.ListOptions) (watch.Interface, error) {
 	if options.ResourceVersion == "" || options.ResourceVersion == "0" {
 		return r.watch(ctx, options)
 	}
 	request := listRequestOf(ctx, options, options.ResourceVersion)
 	deletes, afterList := r.relists.takeServed(request)
-	if !afterList && r.prepareRelist(ctx, options) {
+	if !afterList && r.prepareRelist(ctx, options, options.ResourceVersion) == nil {
 		klog.Infof("[metaserver/reststorage] watch of %s reopened from %s, the client must list again", request.key, options.ResourceVersion)
 		return expiredWatch(options.ResourceVersion), nil
 	}
 	w, err := r.watch(ctx, options)
-	if err != nil {
-		return nil, err
-	}
 	// The watch gets events by now, so no delete falls between it and this check.
-	if afterList && request.deletesSeen() != deletes && r.prepareRelist(ctx, options) {
+	if err == nil && afterList && request.deletesSeen() != deletes {
+		// Nobody reads w during the list, and once its buffers are full it holds up all others.
 		w.Stop()
-		klog.Infof("[metaserver/reststorage] objects deleted between the list and the watch of %s, the client must list again", request.key)
-		return expiredWatch(options.ResourceVersion), nil
+		from := options.ResourceVersion
+		if deletes == deletesMissed {
+			from = "" // the list before may have been a local one, see runLocalWatch
+		}
+		if err = r.prepareRelist(ctx, options, from); err == nil {
+			klog.Infof("[metaserver/reststorage] objects may be gone since the list of %s, the client must list again", request.key)
+			return expiredWatch(options.ResourceVersion), nil
+		}
+		if err = cloudError(err); r.Agent.Offline() {
+			w, err = r.watch(ctx, options)
+		}
+	}
+	if err != nil {
+		// A reflector repeats a watch after a 429 even without Retry-After.
+		if afterList && (repeated(err) || errors.IsTooManyRequests(err)) {
+			// Until the client's retry no watch is open, so a delete may not even reach this node.
+			r.relists.addServed(request, deletesMissed)
+		}
+		return nil, err
 	}
 	return w, nil
 }
@@ -310,12 +383,12 @@ func (r *REST) watch(ctx context.Context, options *metainternalversion.ListOptio
 			klog.Errorf("[metaserver/reststorage] failed to generate application: %v", err)
 			return nil, err
 		}
-		err = r.Agent.Apply(app)
+		err = r.Agent.Apply(ctx, app)
 		// For watch long connection request, we close the application when the watch is closed.
 		if err != nil {
 			klog.Errorf("[metaserver/reststorage] failed to apply for a watch listener from cloud: %v", err)
-			app.Close()
-			return nil, errors.NewInternalError(err)
+			r.Agent.Abandon(app)
+			return nil, err
 		}
 
 		ctx = util.WithApplicationID(ctx, app.ID)
@@ -323,9 +396,14 @@ func (r *REST) watch(ctx context.Context, options *metainternalversion.ListOptio
 		return nil, nil
 	}()
 
-	// If we watch object from cloud failed, try to watch the object from the local metaManager
 	if err != nil {
 		klog.Errorf("[metaserver/reststorage] failed to get a approved application for watch(%v) from cloud application center, %v", info.Path, err)
+		// A local watch gets only the events of the objects that reach this node.
+		if !r.Agent.Offline() {
+			return nil, cloudError(err)
+		}
+		klog.Infof("[metaserver/reststorage] the node is offline, watch(%v) at local", info.Path)
+		return r.watchLocal(ctx, options)
 	}
 
 	return r.Store.Watch(ctx, options)
@@ -338,7 +416,7 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, _ rest.ValidateOb
 			klog.Errorf("[metaserver/reststorage] failed to generate application: %v", err)
 			return nil, err
 		}
-		err = r.Agent.Apply(app)
+		err = r.Agent.Apply(ctx, app)
 		defer app.Close()
 		if err != nil {
 			klog.Errorf("[metaserver/reststorage] failed to create obj: %v", err)
@@ -370,7 +448,7 @@ func (r *REST) Delete(ctx context.Context, _ string, _ rest.ValidateObjectFunc, 
 	}
 	// No watch may cover the object, so nothing else would remove its row (KEDEV-1133).
 	stored := storedValue(ctx)
-	err = r.Agent.Apply(app)
+	err = r.Agent.Apply(ctx, app)
 	defer app.Close()
 	if err != nil {
 		if errors.IsNotFound(err) {
@@ -480,7 +558,7 @@ func (r *REST) Update(ctx context.Context, _ string, objInfo rest.UpdatedObjectI
 		return nil, false, err
 	}
 	defer app.Close()
-	if err := r.Agent.Apply(app); err != nil {
+	if err := r.Agent.Apply(ctx, app); err != nil {
 		return nil, false, err
 	}
 	retObj := new(unstructured.Unstructured)
@@ -497,7 +575,7 @@ func (r *REST) Patch(ctx context.Context, pi metaserver.PatchInfo) (runtime.Obje
 		return nil, err
 	}
 	defer app.Close()
-	if err := r.Agent.Apply(app); err != nil {
+	if err := r.Agent.Apply(ctx, app); err != nil {
 		return nil, err
 	}
 	retObj := new(unstructured.Unstructured)
