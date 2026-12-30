@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -173,4 +174,17 @@ func IndexCheck(length int, indexes ...*int) {
 			*index = 0
 		}
 	}
+}
+
+// CheckNameInBody refuses an object that has another name than the path of the request. The dynamic
+// client takes the name from the object, but the client's right was checked for the one in the path.
+func CheckNameInBody(obj runtime.Object, pathName string) error {
+	accessor, err := meta.Accessor(obj)
+	if err != nil {
+		return apierrors.NewBadRequest(err.Error())
+	}
+	if name := accessor.GetName(); pathName != "" && name != "" && name != pathName {
+		return apierrors.NewBadRequest(fmt.Sprintf("the name of the object (%s) does not match the name in the path (%s)", name, pathName))
+	}
+	return nil
 }

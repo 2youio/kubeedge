@@ -18,11 +18,11 @@ package handlerfactory
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/endpoints/request"
 
 	"github.com/kubeedge/api/apis/devices/v1beta1"
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
@@ -31,16 +31,22 @@ import (
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 )
 
-func updateEdgeDevice() http.Handler {
+// updateEdgeDevice takes the device from the body. The pod's right was checked for the
+// namespace and the name in the path, so the body must have the same.
+func updateEdgeDevice(info *request.RequestInfo) http.Handler {
 	h := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		body, err := io.ReadAll(req.Body)
+		body, err := limitedReadBody(req, int64(3*1024*1024))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		var device *v1beta1.Device
+		var device v1beta1.Device
 		if err := json.Unmarshal(body, &device); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if info.Namespace != "" && device.Namespace != info.Namespace || info.Name != "" && device.Name != info.Name {
+			http.Error(w, "the namespace or the name of the device does not match the path of the request", http.StatusBadRequest)
 			return
 		}
 
@@ -57,7 +63,7 @@ func updateEdgeDevice() http.Handler {
 		})
 		modelMsg := model.NewMessage("").
 			SetResourceVersion(device.ResourceVersion).
-			FillBody(device)
+			FillBody(&device)
 		modelMsg.BuildRouter(source, target, resourece, operation)
 		resp, err := beehiveContext.SendSync(source, *modelMsg, 1*time.Minute)
 		if err != nil {

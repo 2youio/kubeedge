@@ -35,6 +35,7 @@ import (
 	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/klog/v2"
 
+	"github.com/kubeedge/api/apis/devices/v1beta1"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/kubernetes/fakers"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/kubernetes/scope"
 	"github.com/kubeedge/kubeedge/pkg/metaserver"
@@ -54,8 +55,8 @@ func (f *Factory) Create(req *request.RequestInfo) http.Handler {
 }
 
 func (f *Factory) Update(req *request.RequestInfo) http.Handler {
-	if req.Resource == "devices" {
-		h := updateEdgeDevice()
+	if req.APIGroup == v1beta1.GroupName && req.Resource == "devices" && req.Subresource == "" {
+		h := updateEdgeDevice(req)
 		return h
 	}
 	s := scope.NewRequestScope()

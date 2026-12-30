@@ -96,5 +96,9 @@ func checkRequest(app *metaserver.Application) error {
 		return apierrors.NewForbidden(resource, name,
 			errors.New("only cloudcore writes the objects of this API group, requests from edge nodes may only read them"))
 	}
+	if app.Verb == metaserver.Create && name != "" && app.Subresource == "" {
+		// The object would get the name in the body, whatever the path says.
+		return apierrors.NewMethodNotSupported(resource, "create with a name in the path")
+	}
 	return nil
 }

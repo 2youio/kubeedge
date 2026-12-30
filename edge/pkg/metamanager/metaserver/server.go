@@ -205,9 +205,13 @@ func (ls *MetaServer) BuildBasicHandler() http.Handler {
 		}
 
 		if reqInfo.IsResourceRequest {
+			if err := checkRequest(reqInfo); err != nil {
+				responsewriters.ErrorNegotiated(err, ls.NegotiatedSerializer, schema.GroupVersion{}, w, req)
+				return
+			}
 			switch {
 			case reqInfo.Verb == "get":
-				if reqInfo.Subresource == "log" {
+				if isPodSubresource(reqInfo, "log") {
 					ls.Factory.Logs(reqInfo).ServeHTTP(w, req)
 				} else {
 					ls.Factory.Get().ServeHTTP(w, req)
@@ -221,23 +225,30 @@ func (ls *MetaServer) BuildBasicHandler() http.Handler {
 					responsewriters.ErrorNegotiated(err, ls.NegotiatedSerializer, schema.GroupVersion{}, w, req)
 					return
 				}
-				ls.Factory.List().ServeHTTP(w, req)
-			case reqInfo.Verb == "create":
-				if reqInfo.Name == "restart" {
-					ls.Factory.Restart(reqInfo.Namespace).ServeHTTP(w, req)
-				} else if reqInfo.Name == "unhold-upgrade" {
-					if reqInfo.Resource == "pods" {
-						ls.Factory.UnholdUpgrade().ServeHTTP(w, req)
-					} else if reqInfo.Resource == "nodes" {
-						ls.Factory.UnholdUpgradeNode().ServeHTTP(w, req)
-					} else {
-						http.Error(w, "unsupported resource for unhold-upgrade", http.StatusBadRequest)
-					}
-				} else if reqInfo.Name == "confirm-upgrade" {
-					ls.Factory.ConfirmUpgrade().ServeHTTP(w, req)
-				} else if reqInfo.Subresource == "exec" {
-					ls.Factory.Exec(reqInfo).ServeHTTP(w, req)
+				if reqInfo.Verb == "watch" {
+					ls.Factory.Watch().ServeHTTP(w, req)
 				} else {
+					ls.Factory.List().ServeHTTP(w, req)
+				}
+			case reqInfo.Verb == "create":
+				switch {
+				case isAction(reqInfo, "pods", "restart"):
+					ls.Factory.Restart(reqInfo.Namespace).ServeHTTP(w, req)
+				case isAction(reqInfo, "pods", "unhold-upgrade"):
+					ls.Factory.UnholdUpgrade(reqInfo.Namespace).ServeHTTP(w, req)
+				// These two act on the whole node, so a right in one namespace is not enough.
+				case isAction(reqInfo, "nodes", "unhold-upgrade") && reqInfo.Namespace == "":
+					ls.Factory.UnholdUpgradeNode().ServeHTTP(w, req)
+				case isAction(reqInfo, "taskupgrade", "confirm-upgrade") && reqInfo.Namespace == "":
+					ls.Factory.ConfirmUpgrade().ServeHTTP(w, req)
+				case isPodSubresource(reqInfo, "exec"):
+					ls.Factory.Exec(reqInfo).ServeHTTP(w, req)
+				case reqInfo.Name != "" && reqInfo.Subresource == "":
+					// The object would get the name in the body, whatever the path says.
+					resource := schema.GroupResource{Group: reqInfo.APIGroup, Resource: reqInfo.Resource}
+					err := apierrors.NewMethodNotSupported(resource, "create with a name in the path")
+					responsewriters.ErrorNegotiated(err, ls.NegotiatedSerializer, schema.GroupVersion{}, w, req)
+				default:
 					ls.Factory.Create(reqInfo).ServeHTTP(w, req)
 				}
 			case reqInfo.Verb == "delete":

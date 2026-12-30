@@ -752,3 +752,19 @@ func TestDeleteGoneNamespaceRemovesContents(t *testing.T) {
 		t.Errorf("meta_v2 holds %v, want %v", keys, want)
 	}
 }
+
+func TestGetMatchesNamespace(t *testing.T) {
+	s := newTestImitator(t)
+	storeObj(t, s, testObj("v1", "Secret", "other", "s", "uid-s", "1"))
+	storeObj(t, s, testObj("v1", "Node", "", "n", "uid-n", "2"))
+	for key, found := range map[string]bool{
+		"/core/v1/secrets/other/s": true,
+		"/core/v1/secrets/null/s":  false,
+		"/core/v1/secrets/mine/s":  false,
+		"/core/v1/nodes/null/n":    true,
+	} {
+		if _, err := s.Get(context.TODO(), key); (err == nil) != found {
+			t.Errorf("Get(%q): error = %v, want found: %v", key, err, found)
+		}
+	}
+}

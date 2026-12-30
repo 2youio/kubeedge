@@ -555,7 +555,7 @@ func TestUpdateEdgeDeviceImplementation(t *testing.T) {
 		return responseBytes, nil
 	})
 
-	handler := updateEdgeDevice()
+	handler := updateEdgeDevice(&request.RequestInfo{Namespace: "default", Name: "test-device"})
 
 	device := &v1beta1.Device{
 		ObjectMeta: metav1.ObjectMeta{
@@ -577,7 +577,7 @@ func TestUpdateEdgeDeviceImplementation(t *testing.T) {
 
 func TestUpdateEdgeDeviceErrors(t *testing.T) {
 	t.Run("ReadBodyError", func(t *testing.T) {
-		handler := updateEdgeDevice()
+		handler := updateEdgeDevice(&request.RequestInfo{Namespace: "default", Name: "test-device"})
 
 		errorReader := &ErrorReadCloser{Err: errors.New("read error")}
 		req := httptest.NewRequest("PUT", "/apis/devices/v1beta1/namespaces/default/devices/test-device", nil)
@@ -591,7 +591,7 @@ func TestUpdateEdgeDeviceErrors(t *testing.T) {
 	})
 
 	t.Run("UnmarshalError", func(t *testing.T) {
-		handler := updateEdgeDevice()
+		handler := updateEdgeDevice(&request.RequestInfo{Namespace: "default", Name: "test-device"})
 
 		invalidJSON := "this is not valid JSON"
 		req := httptest.NewRequest("PUT", "/apis/devices/v1beta1/namespaces/default/devices/test-device", strings.NewReader(invalidJSON))
@@ -624,7 +624,7 @@ func TestUpdateEdgeDeviceErrors(t *testing.T) {
 			return model.Message{}, errors.New("send sync error")
 		})
 
-		handler := updateEdgeDevice()
+		handler := updateEdgeDevice(&request.RequestInfo{Namespace: "default", Name: "test-device"})
 
 		device := &v1beta1.Device{
 			ObjectMeta: metav1.ObjectMeta{

@@ -406,7 +406,8 @@ func (s *imitator) Get(_ context.Context, key string) (Resp, error) {
 		return Resp{}, err
 	}
 	switch {
-	case len(*results) == 1:
+	// Without a namespace in the key, the query also finds an object of that name in any namespace.
+	case len(*results) == 1 && (*results)[0].Key == key:
 		resp.Kvs = results
 		return resp, nil
 	default:

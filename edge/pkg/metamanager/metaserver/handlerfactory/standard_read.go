@@ -43,3 +43,15 @@ func (f *Factory) List() http.Handler {
 	f.handlers["list"] = h
 	return h
 }
+
+// Watch also serves the paths that ask for a watch without the query parameter, as in "/api/v1/watch/pods".
+func (f *Factory) Watch() http.Handler {
+	if h, ok := f.getHandler("watch"); ok {
+		return h
+	}
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	h := handlers.ListResource(f.storage, f.storage, f.scope, true, f.MinRequestTimeout)
+	f.handlers["watch"] = h
+	return h
+}

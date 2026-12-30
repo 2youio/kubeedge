@@ -162,6 +162,9 @@ func (c *Center) ProcessApplication(app *metaserver.Application) (resp interface
 		if err := app.ReqBodyTo(obj); err != nil {
 			return nil, err
 		}
+		if err := metaserver.CheckNameInBody(obj, name); err != nil {
+			return nil, err
+		}
 		retObj, err := c.dynamicClient.Resource(gvr).Namespace(ns).Create(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), obj, *option, subresources...)
 		if err != nil {
 			return nil, err
@@ -185,6 +188,9 @@ func (c *Center) ProcessApplication(app *metaserver.Application) (resp interface
 		if err := app.ReqBodyTo(obj); err != nil {
 			return nil, err
 		}
+		if err := metaserver.CheckNameInBody(obj, name); err != nil {
+			return nil, err
+		}
 		retObj, err := c.dynamicClient.Resource(gvr).Namespace(ns).Update(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), obj, *option, subresources...)
 		if err != nil {
 			return nil, err
@@ -197,6 +203,9 @@ func (c *Center) ProcessApplication(app *metaserver.Application) (resp interface
 		}
 		var obj = new(unstructured.Unstructured)
 		if err := app.ReqBodyTo(obj); err != nil {
+			return nil, err
+		}
+		if err := metaserver.CheckNameInBody(obj, name); err != nil {
 			return nil, err
 		}
 		retObj, err := c.dynamicClient.Resource(gvr).Namespace(ns).UpdateStatus(utilcontext.WithEdgeNode(context.TODO(), app.Nodename), obj, *option)
