@@ -2,7 +2,9 @@ package metamanager
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,6 +12,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
 
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
@@ -17,11 +21,14 @@ import (
 	cloudmodules "github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/common/constants"
 	connect "github.com/kubeedge/kubeedge/edge/pkg/common/cloudconnection"
+	msgutil "github.com/kubeedge/kubeedge/edge/pkg/common/message"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/client"
 	metaManagerConfig "github.com/kubeedge/kubeedge/edge/pkg/metamanager/config"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao"
+	v2 "github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao/v2"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/kubernetes/storage/sqlite/imitator"
+	"github.com/kubeedge/kubeedge/pkg/metaserver"
 )
 
 // Constants to check metamanager processes
@@ -396,33 +403,165 @@ func (m *metaManager) processQuery(message model.Message) {
 func (m *metaManager) processRemote(message model.Message) {
 	go func() {
 		// TODO: retry
-		originalID := message.GetID()
-		message.UpdateID()
-		resp, err := beehiveContext.SendSync(
-			string(metaManagerConfig.Config.ContextSendModule),
-			message,
-			time.Duration(metaManagerConfig.Config.RemoteQueryTimeout)*time.Second)
-		// The caller waits for a reply to the original ID.
-		message.BuildHeader(originalID, message.GetParentID(), message.GetTimestamp())
+		resp, err := askCloud(message)
+		if err == nil {
+			err = m.storeRemote(&message, resp)
+		}
 		if err != nil {
-			klog.Errorf("process remote failed, req[%s], err: %v", msgDebugInfo(&message), err)
-			feedbackError(fmt.Errorf("failed to process remote: %s", err), message)
+			feedbackError(err, message)
 			return
 		}
-		klog.V(4).Infof("process remote: req[%s], resp[%s]", msgDebugInfo(&message), msgDebugInfo(&resp))
-		respDB, ok := remoteRespToCache(resp)
-		if !ok {
-			feedbackResponse(&message, originalID, &resp)
-			return
+		feedbackResponse(&message, message.GetID(), &resp)
+	}()
+}
+
+func askCloud(message model.Message) (model.Message, error) {
+	request := message
+	// The caller waits for a reply to the original ID.
+	request.UpdateID()
+	resp, err := beehiveContext.SendSync(
+		string(metaManagerConfig.Config.ContextSendModule),
+		request,
+		time.Duration(metaManagerConfig.Config.RemoteQueryTimeout)*time.Second)
+	if err != nil {
+		klog.Errorf("process remote failed, req[%s], err: %v", msgDebugInfo(&message), err)
+		return resp, fmt.Errorf("failed to process remote: %s", err)
+	}
+	klog.V(4).Infof("process remote: req[%s], resp[%s]", msgDebugInfo(&message), msgDebugInfo(&resp))
+	return resp, nil
+}
+
+// storeRemote stores the object of a reply, if it holds one.
+func (m *metaManager) storeRemote(request *model.Message, resp model.Message) error {
+	respDB, ok := remoteRespToCache(resp)
+	if !ok {
+		return nil
+	}
+	row := tokenRowForRequest(request, &respDB)
+	if row == nil {
+		return nil
+	}
+	if err := m.handleMessage(row); err != nil {
+		return err
+	}
+	return storeReply(row)
+}
+
+// storeReply stores the object of a reply for MetaServer too. cloudhub records it as delivered to
+// this node, so no watch on the node would ever get this version from the cloud (KEDEV-1281). It
+// must come before the acknowledgement: until then cloudhub sends no newer version.
+func storeReply(resp *model.Message) error {
+	switch _, resType, _ := parseResource(resp); resType {
+	case model.ResourceTypeConfigmap, model.ResourceTypeSecret, constants.ResourceTypePersistentVolume,
+		constants.ResourceTypePersistentVolumeClaim:
+	default:
+		// cloudhub keeps no record of the others. It records a VolumeAttachment under a namespace
+		// that edged made up, so its DELETE would not find the row.
+		return nil
+	}
+	content, err := resp.GetContentData()
+	if err != nil {
+		return err
+	}
+	obj := objectOf(content)
+	if obj == nil {
+		return nil // the cloud's NotFound
+	}
+	if err := imitator.DefaultV2Client.StoreNewer(obj); err != nil {
+		return fmt.Errorf("failed to store %s for MetaServer: %v", resp.GetResource(), err)
+	}
+	return nil
+}
+
+func objectOf(content []byte) *unstructured.Unstructured {
+	obj := new(unstructured.Unstructured)
+	if err := json.Unmarshal(content, &obj.Object); err != nil || obj.GetUID() == "" {
+		return nil
+	}
+	return obj
+}
+
+// askForEarlierReplies asks the cloud again for the ConfigMaps and Secrets of replies stored before
+// storeReply existed. edged reads them from meta and does not ask. They are not copied from there:
+// the object may be gone, and nothing would remove the copy. Volumes edged asks for at each start.
+func (m *metaManager) askForEarlierReplies(done <-chan struct{}, retry time.Duration) {
+	// Not forever: the object may be gone, or cloudhub may refuse the request without an answer.
+	rounds := 3
+	wait.PollImmediateUntil(retry, func() (bool, error) { //nolint:errcheck
+		if !connect.IsConnected() {
+			return false, nil
 		}
-		if row := tokenRowForRequest(&message, &respDB); row != nil {
-			if err := m.handleMessage(row); err != nil {
-				feedbackError(err, message)
-				return
+		keys, err := repliesMissingInMetaServer()
+		if err != nil {
+			klog.Errorf("failed to look for objects that MetaServer lacks: %v", err)
+			return false, nil
+		}
+		// One at a time, because all nodes may do this after an upgrade.
+		failed := false
+		for _, key := range keys {
+			if !connect.IsConnected() {
+				return false, nil
+			}
+			if err := m.askAgain(key); err != nil {
+				klog.Warningf("MetaServer still lacks %s: %v", key, err)
+				failed = true
 			}
 		}
-		feedbackResponse(&message, originalID, &resp)
-	}()
+		rounds--
+		return !failed || rounds == 0, nil
+	}, done)
+}
+
+func (m *metaManager) askAgain(key string) error {
+	request := msgutil.BuildMsg(modules.MetaGroup, "", modules.EdgedModuleName, key, model.QueryOperation, nil)
+	resp, err := askCloud(*request)
+	if err != nil {
+		return err
+	}
+	// Also if the write fails: cloudhub sends the node nothing else until it has this, and the next
+	// round asks again.
+	defer sendToCloud(resp.NewRespByMessage(&resp, OK))
+	content, err := resp.GetContentData()
+	if err != nil {
+		return err
+	}
+	if objectOf(content) == nil {
+		// Keep the row that edged uses: a cloudcore that has just started may not know the object yet.
+		return errors.New("the cloud sent no object")
+	}
+	return m.storeRemote(request, resp)
+}
+
+// repliesMissingInMetaServer returns the keys of the ConfigMaps and Secrets that are in meta, but
+// not in meta_v2, or there only in an older version.
+func repliesMissingInMetaServer() ([]string, error) {
+	var keys []string
+	for _, resType := range []string{model.ResourceTypeConfigmap, model.ResourceTypeSecret} {
+		rows, err := dao.QueryAllMeta("type", resType)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range *rows {
+			obj := objectOf([]byte(row.Value))
+			if obj == nil {
+				continue
+			}
+			key, err := metaserver.KeyFuncObj(obj)
+			if err != nil {
+				klog.Errorf("no MetaServer key for %s: %v", row.Key, err)
+				continue
+			}
+			stored, err := v2.RawMetaByGVRNN(metaserver.ParseKey(key))
+			if err != nil {
+				return nil, err
+			}
+			rv, err := strconv.ParseUint(obj.GetResourceVersion(), 10, 64)
+			if err != nil || len(*stored) == 0 || (*stored)[0].ResourceVersion < rv {
+				keys = append(keys, row.Key)
+			}
+		}
+	}
+	return keys, nil
 }
 
 // tokenRowForRequest stores a service account token under the spec kubelet asked for,

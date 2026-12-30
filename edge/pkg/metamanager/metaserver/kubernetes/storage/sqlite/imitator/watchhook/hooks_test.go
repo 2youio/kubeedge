@@ -36,7 +36,9 @@ func TestTriggerResourceVersion(t *testing.T) {
 		delivered bool
 	}{
 		{"modified above the watch revision", watch.Modified, "150", true, true},
-		{"modified below the watch revision", watch.Modified, "50", true, false},
+		{"modified below the watch revision", watch.Modified, "50", true, true},
+		{"added below the watch revision", watch.Added, "50", true, true},
+		{"modified without resourceVersion", watch.Modified, "", true, false},
 		{"deleted above the watch revision", watch.Deleted, "150", true, true},
 		{"deleted below the watch revision", watch.Deleted, "50", true, false},
 		{"deleted without resourceVersion (from synccontroller.gcOrphanedObjectSync, late)", watch.Deleted, "", true, false},
