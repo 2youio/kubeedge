@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/agiledragon/gomonkey/v2"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -38,9 +39,12 @@ import (
 	"github.com/kubeedge/kubeedge/edge/mocks/beego"
 	connect "github.com/kubeedge/kubeedge/edge/pkg/common/cloudconnection"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/dbm"
+	"github.com/kubeedge/kubeedge/edge/pkg/common/message"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 	metaManagerConfig "github.com/kubeedge/kubeedge/edge/pkg/metamanager/config"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao"
+	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/agent"
+	metaserverconfig "github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/config"
 )
 
 const (
@@ -864,4 +868,31 @@ func TestProcessQuery(t *testing.T) {
 			t.Errorf("Wrong message receive : Wanted %v and Got %v", want, message.GetContent())
 		}
 	})
+}
+
+// edgehub reports every new connection, and the open watches must then be sent to the cloud again.
+func TestProcessNodeConnection(t *testing.T) {
+	enabled := metaserverconfig.Config.Enable
+	defer func() { metaserverconfig.Config.Enable = enabled }()
+	calls := 0
+	patch := gomonkey.ApplyMethod(agent.DefaultAgent, "OnCloudConnected", func(*agent.Agent) { calls++ })
+	defer patch.Reset()
+
+	for _, tt := range []struct {
+		content string
+		enabled bool
+		want    int
+	}{
+		{connect.CloudConnected, true, 1},
+		{connect.CloudDisconnected, true, 0},
+		{connect.CloudConnected, false, 0},
+	} {
+		calls = 0
+		metaserverconfig.Config.Enable = tt.enabled
+		newMetaManager(true).process(*model.NewMessage("").BuildRouter(message.SourceNodeConnection, modules.MetaGroup,
+			message.ResourceTypeNodeConnection, message.OperationNodeConnection).FillBody(tt.content))
+		if calls != tt.want {
+			t.Errorf("%s with MetaServer enabled %v: %d syncs, want %d", tt.content, tt.enabled, calls, tt.want)
+		}
+	}
 }

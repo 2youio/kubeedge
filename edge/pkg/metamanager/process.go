@@ -17,10 +17,13 @@ import (
 	cloudmodules "github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/common/constants"
 	connect "github.com/kubeedge/kubeedge/edge/pkg/common/cloudconnection"
+	messagepkg "github.com/kubeedge/kubeedge/edge/pkg/common/message"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/client"
 	metaManagerConfig "github.com/kubeedge/kubeedge/edge/pkg/metamanager/config"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao"
+	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/agent"
+	metaserverconfig "github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/config"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/kubernetes/storage/sqlite/imitator"
 )
 
@@ -512,6 +515,13 @@ func (m *metaManager) processVolume(message model.Message) {
 	klog.Infof("process volume send to cloud resp[%+v]", resp)
 }
 
+// processNodeConnection handles edgehub's report that the connection to the cloud is up or down.
+func (m *metaManager) processNodeConnection(message model.Message) {
+	if message.GetContent() == connect.CloudConnected && metaserverconfig.Config.Enable {
+		agent.DefaultAgent.OnCloudConnected()
+	}
+}
+
 func (m *metaManager) process(message model.Message) {
 	operation := message.GetOperation()
 
@@ -533,6 +543,8 @@ func (m *metaManager) process(message model.Message) {
 		constants.CSIOperationTypeControllerPublishVolume,
 		constants.CSIOperationTypeControllerUnpublishVolume:
 		m.processVolume(message)
+	case messagepkg.OperationNodeConnection:
+		m.processNodeConnection(message)
 	default:
 		klog.Errorf("metamanager not supported operation: %v", operation)
 	}
